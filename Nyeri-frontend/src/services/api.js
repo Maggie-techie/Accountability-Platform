@@ -17,6 +17,32 @@ class APIService {
     return response.json();
   }
 
+  static async forgotPassword(email) {
+    const response = await fetch(`${this.baseURL}/auth/forgot-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.error || data.message || 'Failed to send reset link');
+    }
+    return data;
+  }
+
+  static async resetPassword(token, password) {
+    const response = await fetch(`${this.baseURL}/auth/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, password })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.error || data.message || 'Failed to reset password');
+    }
+    return data;
+  }
+
   static async getCurrentUser() {
     return this._authenticatedFetch('/auth/me')
   }
@@ -46,6 +72,16 @@ class APIService {
   static async getConstituencyScore(slug) {
     const response = await fetch(`${this.baseURL}/constituency/${slug}/score`);
     return response.json();
+  }
+
+  static async getConstituencyRankings(category = 'accountability') {
+    const params = new URLSearchParams({ category }).toString();
+    const response = await fetch(`${this.baseURL}/constituency/rankings?${params}`);
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data.error || 'Failed to fetch constituency rankings');
+    }
+    return data;
   }
 
   static async getAllConstituencyScores() {
@@ -84,6 +120,30 @@ class APIService {
         mp: mpData.name ? { name: mpData.name, party: mpData.party } : c.mp
       };
     });
+  }
+
+  // Public Visitor Reviews endpoints
+  static async getReviews({ category = 'All', constituency_slug = 'All', page = 1, limit = 20 } = {}) {
+    const params = new URLSearchParams({ category, constituency_slug, page, limit }).toString();
+    const response = await fetch(`${this.baseURL}/reviews?${params}`);
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data.error || 'Failed to fetch reviews');
+    }
+    return data;
+  }
+
+  static async submitReview(payload) {
+    const response = await fetch(`${this.baseURL}/reviews`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data.error || 'Failed to submit review');
+    }
+    return data;
   }
 
   // Get MP by constituency slug

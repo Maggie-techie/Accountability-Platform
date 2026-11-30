@@ -2,16 +2,70 @@
 @tailwind components;
 @tailwind utilities;
 
-html {
-  scroll-behavior: smooth;
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: clip;
+  position: relative;
 }
 
 body {
-  @apply bg-surface text-ink font-sans antialiased tracking-wider leading-relaxed;
+  @apply bg-surface text-ink font-sans antialiased leading-relaxed;
+  touch-action: pan-y pinch-zoom;
 }
 
-h1, h2, h3, h4 {
+main,
+section,
+article,
+header,
+footer,
+nav {
+  max-width: 100%;
+}
+
+img,
+svg,
+video,
+canvas,
+pre,
+table,
+iframe {
+  max-width: 100%;
+}
+
+h1,
+h2,
+h3,
+h4 {
   @apply font-serif text-ink;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+p,
+li,
+dd,
+dt,
+span,
+a,
+td,
+th {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+pre {
+  white-space: pre-wrap;
+  overflow-x: auto;
 }
 
 /* Visible keyboard focus everywhere */
@@ -21,10 +75,13 @@ h1, h2, h3, h4 {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  * {
+  *,
+  *::before,
+  *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 
@@ -32,6 +89,7 @@ h1, h2, h3, h4 {
   width: 10px;
   height: 10px;
 }
+
 ::-webkit-scrollbar-thumb {
   background: theme('colors.line');
   border-radius: 8px;

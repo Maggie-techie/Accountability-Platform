@@ -1,4 +1,3 @@
-import { useState, useEffect } from 'react'
 import { Link } from 'react-router-dom'
 import { Card, Badge, EmptyState } from '../components/ui'
 import { Breadcrumbs } from '../components/DataDisplay'
@@ -20,10 +19,10 @@ export default function Constituencies() {
   const constituencies = constituenciesData || []
 
   return (
-    <div className="max-w-content mx-auto px-4 sm:px-6 py-8">
+    <div className="max-w-content mx-auto px-4 sm:px-6 py-8 min-w-0">
       <Breadcrumbs items={[{ label: 'Constituencies' }]} />
-      <h1 className="text-3xl font-semibold mb-1">The six constituencies of Nyeri</h1>
-      <p className="text-ink-muted mb-6 max-w-2xl">
+      <h1 className="text-3xl font-semibold mb-1 min-w-0">The six constituencies of Nyeri</h1>
+      <p className="text-ink-muted mb-6 max-w-2xl break-words">
         Kieni, Mathira, Othaya, Tetu, Mukurwe-ini and Nyeri Town each receive their own NG-CDF allocation, audited independently.
       </p>
 
@@ -33,9 +32,9 @@ export default function Constituencies() {
         onRetry={refresh}
         emptyMessage="No constituencies found"
         skeleton={
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {[1,2,3,4,5,6].map(i => (
-              <Card key={i} className="p-5 h-full">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 min-w-0">
+            {[1, 2, 3, 4, 5, 6].map((i) => (
+              <Card key={i} className="p-5 h-full min-w-0">
                 <div className="flex items-center justify-between mb-2">
                   <Skeleton variant="title" className="w-1/2" />
                   <Skeleton variant="badge" />
@@ -59,28 +58,28 @@ export default function Constituencies() {
         {constituencies.length === 0 ? (
           <EmptyState title="No constituencies found" description="No constituency data is currently available." />
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 min-w-0">
             {constituencies.map((c) => {
               const { tone } = scoreCategory(c.accountabilityScore ?? 0)
               const totalAllocation = Object.values(c.allocations_ksm || {}).reduce((sum, v) => sum + (v || 0), 0)
               const mpName = c.mp?.name || c.mp || 'Unknown'
               const mpParty = c.mp?.party || 'Unknown'
               return (
-                <Link key={c.slug} to={`/constituencies/${c.slug}`}>
-                  <Card className="p-5 h-full hover:border-forest-300 transition-colors">
-                    <div className="flex items-center justify-between mb-2">
-                      <h3 className="font-serif font-semibold text-lg text-ink">{c.name}</h3>
-                      <Badge tone={tone}>{c.accountabilityScore ?? '—'}</Badge>
+                <Link key={c.slug} to={`/constituencies/${c.slug}`} className="min-w-0 block">
+                  <Card className="p-5 h-full hover:border-forest-300 transition-colors min-w-0">
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <h3 className="font-serif font-semibold text-lg text-ink truncate">{c.name}</h3>
+                      <Badge tone={tone} className="shrink-0">{c.accountabilityScore ?? '—'}</Badge>
                     </div>
-                    <p className="text-sm text-ink-muted">{mpName} &middot; {mpParty}</p>
+                    <p className="text-sm text-ink-muted truncate">{mpName} &middot; {mpParty}</p>
                     <div className="mt-4 pt-3 border-t border-line grid grid-cols-2 gap-3 text-sm">
-                      <div>
+                      <div className="min-w-0">
                         <p className="text-ink-faint text-xs">Total Allocation</p>
-                        <p className="font-medium text-ink">KSh {totalAllocation.toFixed(1)}M</p>
+                        <p className="font-medium text-ink truncate">KSh {totalAllocation.toFixed(1)}M</p>
                       </div>
-                      <div>
+                      <div className="min-w-0">
                         <p className="text-ink-faint text-xs">Audit opinion</p>
-                        <p className="font-medium text-ink">{c.auditStatus || 'Unknown'}</p>
+                        <p className="font-medium text-ink truncate">{c.auditStatus || c.audit_status || 'Unknown'}</p>
                       </div>
                     </div>
                   </Card>

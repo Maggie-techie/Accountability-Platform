@@ -40,7 +40,7 @@ export function SeverityBadge({ severity }) {
 
 export function Card({ className = '', children, as: As = 'div', ...props }) {
   return (
-    <As className={`bg-surface border border-ink/20 rounded-md shadow-lg ${className}`} {...props}>
+    <As className={`bg-surface border border-ink/20 rounded-md shadow-lg min-w-0 ${className}`} {...props}>
       {children}
     </As>
   )
@@ -58,7 +58,7 @@ export function Alert({ tone = 'info', title, children }) {
   return (
     <div className={`flex gap-3 rounded-md border p-4 text-sm ${tones[tone]}`}>
       <Icon size={18} className="mt-0.5 shrink-0" />
-      <div>
+      <div className="min-w-0">
         {title && <p className="font-semibold mb-0.5">{title}</p>}
         <div className="text-ink-muted">{children}</div>
       </div>
@@ -102,10 +102,10 @@ export function ErrorState({ title = 'Something went wrong', description = 'We c
 
 export function Toast({ type = 'info', message, onClose, duration = 5000 }) {
   const icons = {
-    info: <Info size={18} className="text-forest-600" />,
-    warning: <AlertTriangle size={18} className="text-gold-500" />,
-    success: <CheckCircle2 size={18} className="text-forest-600" />,
-    error: <XCircle size={18} className="text-clay-500" />,
+    info: <Info size={18} className="text-forest-600 shrink-0" />,
+    warning: <AlertTriangle size={18} className="text-gold-500 shrink-0" />,
+    success: <CheckCircle2 size={18} className="text-forest-600 shrink-0" />,
+    error: <XCircle size={18} className="text-clay-500 shrink-0" />,
   }
   const backgrounds = {
     info: 'bg-forest-50 border-forest-200',
@@ -115,15 +115,19 @@ export function Toast({ type = 'info', message, onClose, duration = 5000 }) {
   }
   const Icon = icons[type] || icons.info
 
-  if (typeof window !== 'undefined' && duration > 0) {
-    setTimeout(() => onClose && onClose(), duration)
-  }
+  useEffect(() => {
+    if (!duration || duration <= 0 || !onClose) return
+    const timer = setTimeout(() => {
+      onClose()
+    }, duration)
+    return () => clearTimeout(timer)
+  }, [duration, onClose])
 
   return (
     <div className={`fixed bottom-6 right-6 z-50 flex items-center gap-3 px-4 py-3 rounded-md border shadow-lg animate-slide-in ${backgrounds[type]}`}>
       {Icon}
       <span className="text-sm font-medium text-ink">{message}</span>
-      <button onClick={onClose} className="ml-2 text-ink-muted hover:text-ink">
+      <button type="button" onClick={onClose} className="ml-2 text-ink-muted hover:text-ink">
         <X size={16} />
       </button>
     </div>
@@ -132,11 +136,11 @@ export function Toast({ type = 'info', message, onClose, duration = 5000 }) {
 
 export function Modal({ isOpen, onClose, title, children, size = 'md', showClose = true }) {
   useEffect(() => {
-    if (isOpen) {
-      document.body.style.overflow = 'hidden'
-    }
+    if (!isOpen) return
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
     return () => {
-      document.body.style.overflow = 'unset'
+      document.body.style.overflow = previousOverflow
     }
   }, [isOpen])
 
@@ -159,7 +163,7 @@ export function Modal({ isOpen, onClose, title, children, size = 'md', showClose
         <div className="flex items-center justify-between px-6 py-4 border-b border-ink/10">
           <h3 className="font-semibold text-lg text-ink">{title}</h3>
           {showClose && (
-            <button onClick={onClose} className="p-1 rounded hover:bg-ink/5 text-ink-muted transition-colors">
+            <button type="button" onClick={onClose} className="p-1 rounded hover:bg-ink/5 text-ink-muted transition-colors">
               <XCircle size={20} />
             </button>
           )}

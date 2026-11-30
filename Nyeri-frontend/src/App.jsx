@@ -1,30 +1,33 @@
-import { Routes, Route } from 'react-router-dom'
-import { Suspense, lazy } from 'react'
-import PublicLayout from './layouts/PublicLayout'
-import AdminLayout from './layouts/AdminLayout'
+import { Routes, Route, Navigate } from 'react-router-dom';
+import { Suspense, lazy } from 'react';
+import PublicLayout from './layouts/PublicLayout';
+import AdminLayout from './layouts/AdminLayout';
 
-import Home from './pages/Home'
-import Leaders from './pages/Leaders'
-import LeaderProfile from './pages/LeaderProfile'
-import CountyDashboard from './pages/CountyDashboard'
-import Constituencies from './pages/Constituencies'
-import ConstituencyProfile from './pages/ConstituencyProfile'
-import AccountabilityDashboard from './pages/AccountabilityDashboard'
-import Anomalies from './pages/Anomalies'
-import AnomalyDetails from './pages/AnomalyDetails'
-import Reports from './pages/Reports'
-import About from './pages/About'
+import Home from './pages/Home';
+import Leaders from './pages/Leaders';
+import LeaderProfile from './pages/LeaderProfile';
+import CountyDashboard from './pages/CountyDashboard';
+import Constituencies from './pages/Constituencies';
+import ConstituencyProfile from './pages/ConstituencyProfile';
+import AccountabilityDashboard from './pages/AccountabilityDashboard';
+import Rankings from './pages/Rankings';
+import Reviews from './pages/Reviews';
+import Anomalies from './pages/Anomalies';
+import AnomalyDetails from './pages/AnomalyDetails';
+import Reports from './pages/Reports';
+import About from './pages/About';
 
-import AdminLogin from './pages/admin/AdminLogin'
-import AdminDashboard from './pages/admin/AdminDashboard'
-import AdminDataManagement from './pages/admin/AdminDataManagement'
-import DatasetUpload from './pages/admin/DatasetUpload'
-import DataValidation from './pages/admin/DataValidation'
-import AIModelManagement from './pages/admin/AIModelManagement'
-import SystemManagement from './pages/admin/SystemManagement'
+import AdminLogin from './pages/admin/AdminLogin';
+import AdminResetPassword from './pages/admin/AdminResetPassword';
+import AdminDashboard from './pages/admin/AdminDashboard';
+import AdminDataManagement from './pages/admin/AdminDataManagement';
+import DatasetUpload from './pages/admin/DatasetUpload';
+import DataValidation from './pages/admin/DataValidation';
+import AIModelManagement from './pages/admin/AIModelManagement';
+import SystemManagement from './pages/admin/SystemManagement';
 
 // Lazy-load heavy pages (AI Assistant has model dependencies)
-const AIAssistant = lazy(() => import('./pages/AIAssistant'))
+const AIAssistant = lazy(() => import('./pages/AIAssistant'));
 
 function PageFallback() {
   return (
@@ -37,7 +40,7 @@ function PageFallback() {
         <span className="text-lg font-medium">Loading AI Assistant…</span>
       </div>
     </div>
-  )
+  );
 }
 
 export default function App() {
@@ -51,18 +54,25 @@ export default function App() {
         <Route path="/constituencies" element={<Constituencies />} />
         <Route path="/constituencies/:slug" element={<ConstituencyProfile />} />
         <Route path="/accountability" element={<AccountabilityDashboard />} />
+        <Route path="/rankings" element={<Rankings />} />
+        <Route path="/reviews" element={<Reviews />} />
         <Route path="/anomalies" element={<Anomalies />} />
         <Route path="/anomalies/:id" element={<AnomalyDetails />} />
         <Route path="/reports" element={<Reports />} />
-        <Route path="/assistant" element={
-          <Suspense fallback={<PageFallback />}>
-            <AIAssistant />
-          </Suspense>
-        } />
+        <Route
+          path="/assistant"
+          element={
+            <Suspense fallback={<PageFallback />}>
+              <AIAssistant />
+            </Suspense>
+          }
+        />
         <Route path="/about" element={<About />} />
       </Route>
 
       <Route path="/admin/login" element={<AdminLogin />} />
+      <Route path="/admin/forgot-password" element={<Navigate to="/admin/reset-password" replace />} />
+      <Route path="/admin/reset-password" element={<AdminResetPassword />} />
       <Route path="/admin" element={<AdminLayout />}>
         <Route index element={<AdminDashboard />} />
         <Route path="leaders" element={<AdminDataManagement entity="leaders" />} />
@@ -77,5 +87,5 @@ export default function App() {
         <Route path="system" element={<SystemManagement />} />
       </Route>
     </Routes>
-  )
+  );
 }

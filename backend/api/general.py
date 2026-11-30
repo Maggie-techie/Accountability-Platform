@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from flask import Blueprint, request, jsonify
 from api.database.connection import get_db
 import logging
@@ -21,6 +22,13 @@ general_bp = Blueprint("general", __name__)
 
 # Prevents two training runs from overlapping (e.g. a double click)
 _train_lock = threading.Lock()
+
+ALLOWED_REVIEW_CATEGORIES = {
+    "General Experience",
+    "Data Accuracy",
+    "Bug / Technical",
+    "Feature Suggestion",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -49,6 +57,129 @@ def normalize_severity(value):
 
 
 # ---------------------------------------------------------------------------
+# Public Visitor Reviews & Platform Feedback Endpoints
+# ---------------------------------------------------------------------------
+@general_bp.route("/reviews", methods=["GET"])
+def get_public_reviews():
+    """Retrieve public visitor reviews with summary rating metrics."""
+    try:
+        db = get_db()
+        category = request.args.get("category")
+        constituency_slug = request.args.get("constituency_slug")
+        page = _int_arg("page", 1)
+        limit = _int_arg("limit", 12, maximum=50)
+        skip = (page - 1) * limit
+
+        query = {"status": "approved"}
+        if category and category != "All":
+            query["category"] = category
+        if constituency_slug and constituency_slug != "All":
+            query["constituency_slug"] = constituency_slug
+
+        cursor = db.user_reviews.find(query).sort([("created_at", -1)]).skip(skip).limit(limit)
+        reviews = []
+        for doc in cursor:
+            doc["_id"] = str(doc["_id"])
+            if isinstance(doc.get("created_at"), datetime):
+                doc["created_at"] = doc["created_at"].isoformat()
+            reviews.append(doc)
+
+        total = db.user_reviews.count_documents(query)
+
+        pipeline = [
+            {"$match": {"status": "approved"}},
+            {
+                "$group": {
+                    "_id": None,
+                    "avg_rating": {"$avg": "$rating"},
+                    "total_reviews": {"$sum": 1},
+                }
+            },
+        ]
+        stats_res = list(db.user_reviews.aggregate(pipeline))
+        stats = {
+            "average_rating": round(stats_res[0]["avg_rating"], 1) if stats_res else 0.0,
+            "total_reviews": stats_res[0]["total_reviews"] if stats_res else 0,
+        }
+
+        return jsonify({
+            "success": True,
+            "reviews": reviews,
+            "stats": stats,
+            "pagination": {
+                "page": page,
+                "limit": limit,
+                "total": total,
+                "pages": (total + limit - 1) // limit,
+            },
+        }), 200
+
+    except Exception as e:
+        logging.exception("Error fetching public reviews")
+        return jsonify({"error": "Failed to fetch reviews", "details": str(e)}), 500
+
+
+@general_bp.route("/reviews", methods=["POST"])
+def create_public_review():
+    """Allow any visitor to submit a public review/message about the platform."""
+    try:
+        db = get_db()
+        data = request.get_json(silent=True) or {}
+
+        message = str(
+            data.get("message")
+            or data.get("comment")
+            or data.get("review")
+            or ""
+        ).strip()
+        if not message:
+            return jsonify({"error": "Review message is required."}), 400
+        if len(message) > 1500:
+            return jsonify({"error": "Review message cannot exceed 1500 characters."}), 400
+
+        try:
+            rating = int(data.get("rating", 5))
+        except (TypeError, ValueError):
+            rating = 5
+        rating = max(1, min(5, rating))
+
+        author_name = str(
+            data.get("author_name")
+            or data.get("reviewer_name")
+            or ""
+        ).strip()[:80] or "Nyeri Citizen"
+        category = str(data.get("category", "General Experience")).strip()
+        if category not in ALLOWED_REVIEW_CATEGORIES:
+            category = "General Experience"
+
+        constituency_slug = str(data.get("constituency_slug", "")).strip()
+
+        review_doc = {
+            "author_name": author_name,
+            "constituency_slug": constituency_slug,
+            "category": category,
+            "rating": rating,
+            "message": message,
+            "status": "approved",
+            "created_at": datetime.now(timezone.utc),
+        }
+
+        res = db.user_reviews.insert_one(review_doc)
+        review_doc["_id"] = str(res.inserted_id)
+        review_doc["created_at"] = review_doc["created_at"].isoformat()
+
+        return jsonify({
+            "success": True,
+            "message": "Thank you! Your feedback has been published.",
+            "review": review_doc,
+        }), 201
+
+    except Exception as e:
+        logging.exception("Error creating public review")
+        return jsonify({"error": "Failed to submit review", "details": str(e)}), 500
+
+
+# ---------------------------------------------------------------------------
 # Unified Findings Endpoint
 # ---------------------------------------------------------------------------
 @general_bp.route("/findings", methods=["GET"])
@@ -56,10 +187,10 @@ def get_unified_findings():
     """
     Get all audit findings for both Governor and MP leaders in a unified format.
     Query parameters:
-    - leader_type: governor / constituency
-    - constituency_slug: filter constituency findings (implies leader_type=constituency)
-    - finding_type: misappropriation / correct_appropriation
-    - page (default 1), limit (default 10, max 100)
+- leader_type: governor / constituency
+- constituency_slug: filter constituency findings (implies leader_type=constituency)
+- finding_type: misappropriation / correct_appropriation
+- page (default 1), limit (default 10, max 100)
     """
     try:
         db = get_db()
@@ -96,7 +227,6 @@ def get_unified_findings():
                     "finding_type": f.get("finding_type", ""),
                     "misappropriation_notes": "",
                     "recommendation": "",
-                    # Some records store the text under "finding" instead of "note"
                     "note": f.get("note") or f.get("finding", ""),
                     "fy_reviewed": f.get("fy_reviewed", ""),
                     "amount_at_risk": f.get("amount_at_risk", ""),
@@ -107,10 +237,8 @@ def get_unified_findings():
         if leader_type != "constituency":
             query = {}
             if finding_type:
-                # Governor data uses "correct" where MP data uses "correct_appropriation"
                 query["finding_type"] = "correct" if finding_type == "correct_appropriation" else finding_type
 
-            # NOTE: collection is county_audit_findings (same one admin/summary and /anomalies use)
             for f in db.county_audit_findings.find(query):
                 findings.append({
                     "_id": str(f["_id"]),
@@ -132,7 +260,6 @@ def get_unified_findings():
                     "county_code": f.get("county_code", ""),
                 })
 
-        # Paginate the combined list so page N really is page N across both sources
         total = len(findings)
         return jsonify({
             "findings": findings[skip:skip + limit],
@@ -245,7 +372,6 @@ def admin_summary():
         for finding in recent_governor_findings:
             finding["_id"] = str(finding["_id"])
 
-        # Status fields the dashboard cards read
         flagged_findings = db.audit_findings.count_documents({"finding_type": "misappropriation"})
         validation_status = "Attention needed" if flagged_findings > 0 else "No issues flagged"
 
@@ -292,7 +418,7 @@ def get_anomalies():
         db = get_db()
 
         constituency_slug = request.args.get('constituency_slug')
-        leader_type = request.args.get('leader_type')  # governor or constituency
+        leader_type = request.args.get('leader_type')
         limit = _int_arg('limit', 50, maximum=500)
 
         anomalies = []
@@ -339,7 +465,7 @@ def get_anomalies():
 def admin_import_history():
     """Get history of data imports (mock data until an imports collection exists)"""
     try:
-        get_db()  # keep the connection check
+        get_db()
 
         import_history = [
             {"id": "1", "timestamp": "2024-01-15T10:30:00Z", "data_type": "constituencies", "records_imported": 290, "status": "completed", "imported_by": "system"},
@@ -363,10 +489,8 @@ def get_admin_users():
     try:
         db = get_db()
 
-        # Check if admin_users collection exists, if not create it
         if 'admin_users' not in db.list_collection_names():
             db.create_collection('admin_users')
-            # Create default admin user
             default_admin = {
                 "email": "karongo27@gmail.com",
                 "status": "Active",
@@ -397,12 +521,10 @@ def create_admin_user():
         if not email:
             return jsonify({"error": "Email cannot be empty"}), 400
 
-        # Check if user already exists
         existing = db.admin_users.find_one({"email": email})
         if existing:
             return jsonify({"error": "Admin user with this email already exists"}), 409
 
-        # Create new admin user
         new_user = {
             "email": email,
             "status": "Active",
@@ -428,7 +550,6 @@ def delete_admin_user(email):
     try:
         db = get_db()
 
-        # Prevent deleting the last admin user
         user_count = db.admin_users.count_documents({})
         if user_count <= 1:
             return jsonify({"error": "Cannot delete the last admin user"}), 400
@@ -457,6 +578,7 @@ def parse_csv_content(content):
     reader = csv.DictReader(io.StringIO(content))
     return list(reader)
 
+
 @general_bp.route("/dataset/upload", methods=["POST"])
 def dataset_upload():
     """Upload a dataset file"""
@@ -468,10 +590,7 @@ def dataset_upload():
         if file.filename == '':
             return jsonify({"error": "No file selected"}), 400
 
-        # Read file content
         content = file.read().decode('utf-8')
-
-        # Parse CSV to get preview
         preview_data = parse_csv_content(content)
 
         return jsonify({
@@ -479,7 +598,7 @@ def dataset_upload():
             "message": "File uploaded successfully",
             "data": {
                 "filename": file.filename,
-                "preview": preview_data[:10],  # First 10 rows for preview
+                "preview": preview_data[:10],
                 "total_rows": len(preview_data),
                 "columns": list(preview_data[0].keys()) if preview_data else []
             }
@@ -536,7 +655,6 @@ def dataset_validate():
         content = file.read().decode('utf-8')
         rows = parse_csv_content(content)
 
-        # Define required columns per dataset type
         required_columns = {
             'constituencies': ['name', 'slug', 'county'],
             'allocations': ['constituency_slug', 'financial_year', 'amount_kshm'],
@@ -559,7 +677,6 @@ def dataset_validate():
                             "detail": f"Required column '{req}' not found in CSV"
                         })
 
-        # Check for empty required fields
         for i, row in enumerate(rows):
             if dataset_type in required_columns:
                 for req in required_columns[dataset_type]:
@@ -609,7 +726,6 @@ def dataset_import():
         if dataset_type == 'constituencies':
             for i, row in enumerate(rows):
                 try:
-                    # Check if slug exists
                     existing = db.constituencies.find_one({"slug": row.get('slug')})
                     if existing:
                         errors.append(f"Row {i+1}: Constituency with slug '{row.get('slug')}' already exists")
@@ -739,10 +855,8 @@ def detect_gnn_anomalies():
         if result["status"] != "success":
             return jsonify({"error": "Failed to detect anomalies with GNN model", "details": result}), 500
 
-        # Save anomalies to database for AI engine to use as context
         anomalies_to_save = []
         for anomaly in result.get("anomalies", []):
-            # Add metadata for easier querying
             doc = {
                 "detection_timestamp": result.get("timestamp"),
                 "model_version": f"GVAE-{detector.embedding_dim}d-{detector.epochs}ep",
@@ -753,10 +867,8 @@ def detect_gnn_anomalies():
             anomalies_to_save.append(doc)
 
         if anomalies_to_save:
-            # Clear old anomalies and insert new ones
             db.gnn_anomalies.delete_many({})
             db.gnn_anomalies.insert_many(anomalies_to_save)
-            # Create index for faster lookups
             db.gnn_anomalies.create_index([("metadata.constituency_slug", 1)])
 
         return jsonify({
@@ -799,7 +911,7 @@ def gnn_model_status():
                     "hidden_dim": detector.hidden_dim,
                     "embedding_dim": detector.embedding_dim,
                 } if trained else None,
-                "history": list(reversed(detector.training_history)),  # newest first
+                "history": list(reversed(detector.training_history)),
             },
         }), 200
 
@@ -817,14 +929,11 @@ def get_governor_data(db, governor_name):
     if not profile:
         return None
 
-    # Total revenue across all years (amount_kshb is in KSh billions)
     finances = list(db.county_finances.find({"governor": governor_name}))
     total_revenue = sum(f.get("amount_kshb", 0) for f in finances)
 
-    # cursor.count() was removed in PyMongo 4
     audit_count = db.county_audit_findings.count_documents({"governor": governor_name})
 
-    # Average department absorption rate
     depts = list(db.department_absorption.find({}))
     avg_absorption = sum(d.get("absorption_rate", 0) for d in depts) / len(depts) if depts else 0
 
@@ -847,7 +956,6 @@ def get_constituency_data(db, constituency_slug):
     if not constituency:
         return None
 
-    # Total allocations across all years (amount_kshm is in KSh millions)
     allocations = list(db.allocations.find({"constituency_slug": constituency_slug}))
     total_allocations = sum(a.get("amount_kshm", 0) for a in allocations)
 
@@ -874,21 +982,17 @@ def calculate_leader_metrics(db, leader_data, leader_type, metrics):
     metrics_dict = {}
 
     if "audit" in metrics:
-        # Fewer audit findings is better
         metrics_dict["audit"] = max(0, 100 - leader_data.get("audit_count", 0) * 10)
 
     if leader_type == "governor":
         if "financial" in metrics:
-            # total_revenue is in KSh billions; scale so ~10B maps to 100
             metrics_dict["financial"] = min(leader_data.get("total_revenue", 0) / 10.0 * 100, 100)
 
         if "performance" in metrics:
-            # Average department absorption rate (already a percentage)
             metrics_dict["performance"] = min(leader_data.get("avg_absorption", 0), 100)
 
-    else:  # constituency
+    else:
         if "financial" in metrics:
-            # total_allocations is in KSh millions; scale so ~500M maps to 100
             metrics_dict["financial"] = min(leader_data.get("total_allocations", 0) / 500.0 * 100, 100)
 
         if "performance" in metrics:

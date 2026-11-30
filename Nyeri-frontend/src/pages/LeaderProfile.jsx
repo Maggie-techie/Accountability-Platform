@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useParams, useNavigate, Link } from 'react-router-dom'
 import { LineChart, Line, XAxis, YAxis, Tooltip as RTooltip, ResponsiveContainer, CartesianGrid } from 'recharts'
-import { FileDown, MessageCircleQuestion } from 'lucide-react'
+import { FileDown, MessageCircleQuestion, Star } from 'lucide-react'
 import { Card, Badge, Button, Toast } from '../components/ui'
 import { Breadcrumbs, Tabs } from '../components/DataDisplay'
 import { ScoreGauge, AIDisclaimer } from '../components/Insights'
@@ -50,6 +50,13 @@ export default function LeaderProfile() {
   const [tab, setTab] = useState('Verified Source Data')
   const [toast, setToast] = useState(null)
 
+  // Public Reviews state
+  const [reviewerName, setReviewerName] = useState('')
+  const [rating, setRating] = useState(5)
+  const [comment, setComment] = useState('')
+  const [submittingReview, setSubmittingReview] = useState(false)
+  const [submittedReviews, setSubmittedReviews] = useState([])
+
   // Fetch data independently with persistent caching (slug-specific keys)
   const { data: governorData, isLoading: govLoading, error: govError } = useSharedAsyncData(
     'governor-profile',
@@ -84,6 +91,85 @@ export default function LeaderProfile() {
     (slug === governorData._id || slug === governorData.id)
   )
   const constituency = constituenciesData.find((c) => c.slug === slug || c._id === slug)
+  const reviewConstituencySlug = isGovernor ? 'nyeri-county' : (constituency?.slug || slug || '')
+
+  // Fetch public reviews for this leader
+  useEffect(() => {
+    if (!reviewConstituencySlug) return
+    let active = true
+    const fetchReviews = async () => {
+      try {
+        const res = typeof APIService.getReviews === 'function'
+          ? await APIService.getReviews({ constituency_slug: reviewConstituencySlug, limit: 20 })
+          : await (await fetch(`${APIService.baseURL}/reviews?constituency_slug=${encodeURIComponent(reviewConstituencySlug)}&limit=20`)).json()
+        const list = res?.reviews || res?.data?.reviews || res?.data || []
+        if (active && Array.isArray(list)) {
+          setSubmittedReviews(list)
+        }
+      } catch (err) {
+        console.warn('Could not load public reviews:', err)
+      }
+    }
+    fetchReviews()
+    return () => { active = false }
+  }, [reviewConstituencySlug])
+
+  const handleReviewSubmit = async (e) => {
+    e.preventDefault()
+    const trimmedMessage = comment.trim()
+    if (!trimmedMessage) {
+      setToast({ type: 'error', message: 'Please enter a review message before submitting.' })
+      return
+    }
+
+    setSubmittingReview(true)
+    const authorName = reviewerName.trim() || 'Anonymous Resident'
+
+    try {
+      const payload = {
+        constituency_slug: reviewConstituencySlug,
+        category: 'General Experience',
+        author_name: authorName,
+        reviewer_name: authorName,
+        rating: Number(rating),
+        message: trimmedMessage,
+        comment: trimmedMessage,
+      }
+
+      let res
+      if (typeof APIService.createReview === 'function') {
+        res = await APIService.createReview(payload)
+      } else {
+        const rawResp = await fetch(`${APIService.baseURL}/reviews`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+        res = await rawResp.json()
+        if (!rawResp.ok) {
+          throw new Error(res?.error || 'Failed to submit review')
+        }
+      }
+
+      const created = res?.review || res?.data || {
+        _id: String(Date.now()),
+        author_name: authorName,
+        rating: Number(rating),
+        message: trimmedMessage,
+        created_at: new Date().toISOString(),
+      }
+
+      setSubmittedReviews((prev) => [created, ...prev])
+      setReviewerName('')
+      setComment('')
+      setRating(5)
+      setToast({ type: 'success', message: 'Thank you! Your review has been published.' })
+    } catch (err) {
+      setToast({ type: 'error', message: err.message || 'Failed to submit review' })
+    } finally {
+      setSubmittingReview(false)
+    }
+  }
 
   // Fetch constituency score if MP
   const { data: constituencyScoreResponse, isLoading: constScoreLoading } = useSharedAsyncData(
@@ -275,7 +361,7 @@ export default function LeaderProfile() {
         </div>
       </Card>
 
-      <Tabs tabs={['Verified Source Data', 'Audit Findings', 'AI Analysis']} active={tab} onChange={setTab} />
+      <Tabs tabs={['Verified Source Data', 'Audit Findings', 'AI Analysis', 'Public Reviews']} active={tab} onChange={setTab} />
 
       <div className="pt-6">
         {tab === 'Verified Source Data' && (
@@ -442,6 +528,87 @@ export default function LeaderProfile() {
                 </Card>
               ))
             )}
+          </div>
+        )}
+
+        {tab === 'Public Reviews' && (
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <Card className="p-6 lg:col-span-1 h-fit">
+              <h3 className="font-serif font-semibold text-lg mb-4">Submit a review</h3>
+              <form onSubmit={handleReviewSubmit} className="space-y-4">
+                <div>
+                  <label className="block text-sm font-medium text-ink mb-1">Your name (optional)</label>
+                  <input
+                    type="text"
+                    value={reviewerName}
+                    onChange={(e) => setReviewerName(e.target.value)}
+                    placeholder="Anonymous Resident"
+                    className="w-full px-3 py-2 text-sm rounded border border-ink/20 bg-surface text-ink"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-ink mb-1">Rating</label>
+                  <select
+                    value={rating}
+                    onChange={(e) => setRating(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-sm rounded border border-ink/20 bg-surface text-ink"
+                  >
+                    <option value={5}>5 / 5 — Excellent</option>
+                    <option value={4}>4 / 5 — Good</option>
+                    <option value={3}>3 / 5 — Fair</option>
+                    <option value={2}>2 / 5 — Poor</option>
+                    <option value={1}>1 / 5 — Very Poor</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-ink mb-1">Review message</label>
+                  <textarea
+                    rows={4}
+                    value={comment}
+                    onChange={(e) => setComment(e.target.value)}
+                    placeholder="Share your feedback about this leader..."
+                    className="w-full px-3 py-2 text-sm rounded border border-ink/20 bg-surface text-ink"
+                  />
+                </div>
+
+                <Button type="submit" disabled={submittingReview} className="w-full">
+                  {submittingReview ? 'Submitting...' : 'Submit Review'}
+                </Button>
+              </form>
+            </Card>
+
+            <div className="lg:col-span-2 space-y-4">
+              {submittedReviews.length === 0 ? (
+                <Card className="p-6">
+                  <p className="text-sm text-ink-muted">No public reviews yet for {name}.</p>
+                </Card>
+              ) : (
+                submittedReviews.map((rev, idx) => {
+                  const displayName = rev.author_name || rev.reviewer_name || 'Anonymous Resident'
+                  const displayText = rev.message || rev.comment || rev.review || ''
+                  const formattedDate = rev.created_at
+                    ? (Number.isNaN(Date.parse(rev.created_at)) ? rev.created_at : new Date(rev.created_at).toLocaleString())
+                    : ''
+
+                  return (
+                    <Card key={rev._id || rev.id || idx} className="p-5">
+                      <div className="flex items-center justify-between gap-3 mb-2">
+                        <p className="font-medium text-ink">{displayName}</p>
+                        <span className="inline-flex items-center gap-1 text-xs font-medium text-forest-700">
+                          <Star size={14} /> {rev.rating}/5
+                        </span>
+                      </div>
+                      <p className="text-sm text-ink-muted whitespace-pre-line">{displayText}</p>
+                      {formattedDate && (
+                        <p className="text-xs text-ink-faint mt-2">{formattedDate}</p>
+                      )}
+                    </Card>
+                  )
+                })
+              )}
+            </div>
           </div>
         )}
       </div>

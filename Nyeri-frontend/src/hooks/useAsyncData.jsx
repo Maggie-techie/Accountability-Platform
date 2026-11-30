@@ -2,26 +2,19 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 
 /**
  * Global cache for sharing data across components and persisting across mounts
- * This is a module-level Map that survives component unmount/remount cycles
+ * Module-level Map that survives component unmount/remount cycles
  */
 export const globalCache = new Map()
 
-/**
- * Custom hook for async data fetching with:
- * - Immediate skeleton rendering (no blocking)
- * - Automatic deduplication (same key = same promise)
- * - Persistent caching with TTL (survives page navigation)
- * - Retry on error
- */
 export function useAsyncData(key, fetcher, options = {}) {
   const {
     immediate = true,
-    cacheTime = 5 * 60 * 1000, // 5 min default cache
+    cacheTime = 5 * 60 * 1000,
     retry = 1,
     retryDelay = 1000,
     onSuccess,
     onError,
-    persistent = true, // When true, uses globalCache to persist across mounts
+    persistent = true,
   } = options
 
   const [data, setData] = useState(null)
@@ -29,14 +22,17 @@ export function useAsyncData(key, fetcher, options = {}) {
   const [isLoading, setIsLoading] = useState(immediate)
   const [isRefreshing, setIsRefreshing] = useState(false)
 
-  // Per-instance cache for deduplication within same mount
   const cacheRef = useRef(new Map())
   const abortRef = useRef(null)
   const mountedRef = useRef(true)
   const fetcherRef = useRef(fetcher)
-  fetcherRef.current = fetcher
+  const onSuccessRef = useRef(onSuccess)
+  const onErrorRef = useRef(onError)
 
-  // Cleanup on unmount
+  fetcherRef.current = fetcher
+  onSuccessRef.current = onSuccess
+  onErrorRef.current = onError
+
   useEffect(() => {
     mountedRef.current = true
     return () => {
@@ -45,72 +41,80 @@ export function useAsyncData(key, fetcher, options = {}) {
     }
   }, [])
 
-  const getCache = useCallback(() => persistent ? globalCache : cacheRef.current, [persistent])
+  const getCache = useCallback(
+    () => (persistent ? globalCache : cacheRef.current),
+    [persistent]
+  )
 
-  const execute = useCallback(async (isRetry = false) => {
-    if (!isRetry) {
-      // Check cache first (global or local)
-      const cache = getCache()
-      const cached = cache.get(key)
-      if (cached && Date.now() - cached.timestamp < cacheTime) {
-        setData(cached.data)
-        setIsLoading(false)
-        return cached.data
-      }
-    }
-
-    if (!isRetry) setIsLoading(true)
-    else setIsRefreshing(true)
-    setError(null)
-
-    // Abort previous request
-    if (abortRef.current) abortRef.current.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
-
-    let attempt = 0
-    while (attempt <= retry) {
-      try {
-        const result = await fetcherRef.current(controller.signal)
-
-        if (!mountedRef.current) return null
-        if (controller.signal.aborted) return null
-
-        // Cache successful result (global or local)
+  const execute = useCallback(
+    async (isRetry = false) => {
+      if (!isRetry) {
         const cache = getCache()
-        cache.set(key, { data: result, timestamp: Date.now() })
-
-        setData(result)
-        setError(null)
-        onSuccess?.(result)
-        return result
-      } catch (err) {
-        if (err.name === 'AbortError' || !mountedRef.current) return null
-
-        attempt++
-        if (attempt <= retry) {
-          await new Promise(r => setTimeout(r, retryDelay * attempt))
-        } else {
-          if (!mountedRef.current) return null
-          setError(err)
-          onError?.(err)
-          throw err
+        const cached = cache.get(key)
+        if (cached && Date.now() - cached.timestamp < cacheTime) {
+          if (mountedRef.current) {
+            setData(cached.data)
+            setError(null)
+            setIsLoading(false)
+          }
+          return cached.data
         }
-      } finally {
-        if (!isRetry) setIsLoading(false)
-        else setIsRefreshing(false)
       }
-    }
-  }, [key, cacheTime, retry, retryDelay, onSuccess, onError, getCache])
 
-  // Initial fetch
+      if (mountedRef.current) {
+        if (!isRetry) setIsLoading(true)
+        else setIsRefreshing(true)
+        setError(null)
+      }
+
+      if (abortRef.current) abortRef.current.abort()
+      const controller = new AbortController()
+      abortRef.current = controller
+
+      let attempt = 0
+      while (attempt <= retry) {
+        try {
+          const result = await fetcherRef.current(controller.signal)
+
+          if (!mountedRef.current || controller.signal.aborted) return null
+
+          const cache = getCache()
+          cache.set(key, { data: result, timestamp: Date.now() })
+
+          setData(result)
+          setError(null)
+          if (!isRetry) setIsLoading(false)
+          else setIsRefreshing(false)
+          onSuccessRef.current?.(result)
+          return result
+        } catch (err) {
+          if (err?.name === 'AbortError' || !mountedRef.current || controller.signal.aborted) {
+            return null
+          }
+
+          attempt++
+          if (attempt <= retry) {
+            await new Promise((r) => setTimeout(r, retryDelay * attempt))
+          } else {
+            setError(err)
+            if (!isRetry) setIsLoading(false)
+            else setIsRefreshing(false)
+            onErrorRef.current?.(err)
+            throw err
+          }
+        }
+      }
+    },
+    [key, cacheTime, retry, retryDelay, getCache]
+  )
+
   useEffect(() => {
     if (immediate) {
-      execute()
+      execute(false).catch(() => {})
     }
   }, [immediate, execute])
 
-  const refresh = useCallback(() => execute(true), [execute])
+  const refresh = useCallback(() => execute(true).catch(() => null), [execute])
   const clearCache = useCallback(() => getCache().delete(key), [key, getCache])
 
   return {
@@ -124,17 +128,10 @@ export function useAsyncData(key, fetcher, options = {}) {
   }
 }
 
-/**
- * Shared async data hook - alias for useAsyncData with persistent=true
- * Use this when you want data to persist across component mounts/page navigations
- */
 export function useSharedAsyncData(key, fetcher, options = {}) {
   return useAsyncData(key, fetcher, { ...options, persistent: true })
 }
 
-/**
- * Skeleton component for consistent loading states
- */
 export function Skeleton({ className = '', variant = 'text' }) {
   const base = 'animate-pulse bg-forest-100 rounded'
   const variants = {
@@ -147,30 +144,28 @@ export function Skeleton({ className = '', variant = 'text' }) {
     chart: 'h-64 w-full',
     tableRow: 'h-10 w-full',
   }
-  // Use span for inline variants to avoid DOM nesting issues inside <p> tags
   const inlineVariants = ['text', 'title', 'badge', 'kpi']
   const Tag = inlineVariants.includes(variant) ? 'span' : 'div'
   return <Tag className={`${base} ${variants[variant]} ${className}`} />
 }
 
-/**
- * Wrapper that shows skeleton while loading, then content
- */
 export function AsyncContent({
   children,
   isLoading,
   error,
   skeleton,
   emptyMessage = 'No data available',
-  onRetry
+  onRetry,
 }) {
   if (isLoading) {
-    return skeleton || (
-      <div className="space-y-4">
-        <Skeleton variant="title" className="w-1/3" />
-        <Skeleton variant="text" className="w-1/2" />
-        <Skeleton variant="text" className="w-1/3" />
-      </div>
+    return (
+      skeleton || (
+        <div className="space-y-4">
+          <Skeleton variant="title" className="w-1/3" />
+          <Skeleton variant="text" className="w-1/2" />
+          <Skeleton variant="text" className="w-1/3" />
+        </div>
+      )
     )
   }
 
@@ -179,7 +174,7 @@ export function AsyncContent({
       <div className="text-center py-8 text-ink-danger">
         <p className="mb-2">Failed to load</p>
         <p className="text-sm text-ink-muted mb-4">{error.message}</p>
-        <button onClick={onRetry} className="text-forest-700 hover:underline text-sm">
+        <button type="button" onClick={onRetry} className="text-forest-700 hover:underline text-sm">
           Try again
         </button>
       </div>
@@ -187,11 +182,7 @@ export function AsyncContent({
   }
 
   if (!children || (Array.isArray(children) && children.length === 0)) {
-    return (
-      <div className="text-center py-8 text-ink-muted">
-        {emptyMessage}
-      </div>
-    )
+    return <div className="text-center py-8 text-ink-muted">{emptyMessage}</div>
   }
 
   return <>{children}</>

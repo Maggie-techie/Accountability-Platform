@@ -1,9 +1,9 @@
-import { useState, useEffect} from 'react'
+import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { ArrowRight, Database, Cpu, MessageSquareText, ScrollText, ShieldCheck, AlertCircle } from 'lucide-react'
 import { Card, Badge, Button } from '../components/ui'
 import { SearchBar } from '../components/Filters'
-import { AIDisclaimer } from '../components/Insights'
+import { ScoreGauge, AIDisclaimer } from '../components/Insights'
 import APIService from '../services/api'
 import { LEADER_PHOTOS } from '../utils/leaderPhotos'
 import { useSharedAsyncData, Skeleton, AsyncContent } from '../hooks/useAsyncData.jsx'
@@ -19,6 +19,12 @@ export default function Home() {
   const { data: governor, isLoading: govLoading, error: govError, refresh: refreshGov } = useSharedAsyncData(
     'governor-profile',
     () => APIService.getGovernorProfile(),
+    { cacheTime: 10 * 60 * 1000 }
+  )
+
+  const { data: governorScoreResponse } = useSharedAsyncData(
+    'governor-score',
+    () => (typeof APIService.getGovernorScore === 'function' ? APIService.getGovernorScore().catch(() => null) : Promise.resolve(null)),
     { cacheTime: 10 * 60 * 1000 }
   )
 
@@ -45,6 +51,15 @@ export default function Home() {
   const anyLoading = govLoading || constLoading || auditLoading || financeLoading
   const anyError = govError
 
+  const governorScore =
+    governor?.accountabilityScore ??
+    governor?.accountability_score ??
+    governor?.score ??
+    governorScoreResponse?.score ??
+    governorScoreResponse?.accountabilityScore ??
+    governorScoreResponse?.accountability_score ??
+    null
+
   // Search handler - checks for constituency first, then falls back to leader search
   const handleSearch = async (e) => {
     e.preventDefault()
@@ -57,10 +72,10 @@ export default function Home() {
     try {
       // First, check if query matches a constituency (by name or slug, case-insensitive)
       const matchedConstituency = constituencies.find((c) =>
-        c.name.toLowerCase() === query.toLowerCase() ||
-        c.slug.toLowerCase() === query.toLowerCase() ||
-        c.name.toLowerCase().includes(query.toLowerCase()) ||
-        query.toLowerCase().includes(c.name.toLowerCase())
+        (c.name || '').toLowerCase() === query.toLowerCase() ||
+        (c.slug || '').toLowerCase() === query.toLowerCase() ||
+        (c.name || '').toLowerCase().includes(query.toLowerCase()) ||
+        query.toLowerCase().includes((c.name || '').toLowerCase())
       )
 
       if (matchedConstituency) {
@@ -182,7 +197,7 @@ export default function Home() {
                       return (
                         <img
                           src={photo}
-                          alt={`${governor.name} photo`}
+                          alt={`${governor.name || 'Governor'} photo`}
                           className="h-full w-full object-cover"
                           onError={(e) => {
                             e.currentTarget.onerror = null;
@@ -193,7 +208,7 @@ export default function Home() {
                       );
                     }
                     // Fallback to initials
-                    return governor.name.split(' ').slice(-1)[0][0];
+                    return (governor.name || '?').split(' ').slice(-1)[0][0];
                   })()}
                 </div>
                 <div>
@@ -203,10 +218,7 @@ export default function Home() {
                 </div>
               </div>
               <div className="flex items-center gap-6">
-                <div className="text-center">
-                  <p className="text-2xl font-serif font-semibold text-forest-700">{governor.accountabilityScore}</p>
-                  <p className="text-xs text-ink-muted">Accountability score</p>
-                </div>
+                <ScoreGauge score={governorScore} size={104} />
                 <Button variant="secondary" onClick={() => navigate(`/leaders/${governor.id || governor._id}`)}>View profile</Button>
               </div>
             </Card>

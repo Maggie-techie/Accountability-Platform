@@ -1,5 +1,5 @@
-import { useMemo, useState, useEffect, useCallback } from 'react'
-import { Pencil, Trash2, Eye, Plus, X, Loader2 } from 'lucide-react'
+import { useMemo, useState, useCallback } from 'react'
+import { Pencil, Trash2, Eye, Plus, Loader2 } from 'lucide-react'
 import { Card, Badge, Button, Input, Select, Modal, Toast } from '../../components/ui'
 import { SearchBar } from '../../components/Filters'
 import { Pagination, Table, usePagination } from '../../components/DataDisplay'
@@ -31,11 +31,9 @@ const endpoints = {
 // ---------------------------------------------------------------------------
 // Response helpers
 // ---------------------------------------------------------------------------
-// The API wraps payloads as { success, data }.
 const unwrap = (json) =>
   json && typeof json === 'object' && !Array.isArray(json) && 'data' in json ? json.data : json
 
-// Always return an array, whatever shape the backend sends.
 const toArray = (value, ...keys) => {
   if (Array.isArray(value)) return value
   for (const key of keys) {
@@ -44,15 +42,35 @@ const toArray = (value, ...keys) => {
   return []
 }
 
-// Collapse stray newlines/whitespace that come from the source spreadsheets.
 const clean = (v) => (v == null || v === '' ? null : String(v).replace(/\s+/g, ' ').trim())
+
+const numOrNull = (v) => {
+  if (v == null || v === '') return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
+}
 
 const fmtNum = (n) => {
   const num = Number(n)
   return n == null || n === '' || !Number.isFinite(num) ? '—' : num.toLocaleString()
 }
 
-// "Hon. John Kaguchia (UDA)" -> "UDA"
+const extractRecordId = (r) => {
+  const rawId = r?.id ?? r?._id ?? r?.finance_id ?? r?.record_id ?? null
+  if (rawId && typeof rawId === 'object' && '$oid' in rawId) return rawId.$oid
+  return rawId
+}
+
+const assertApiSuccess = (res, fallbackMsg) => {
+  if (res && typeof res === 'object' && res.error) {
+    throw new Error(res.error)
+  }
+  if (res && typeof res === 'object' && res.success === false) {
+    throw new Error(res.message || fallbackMsg)
+  }
+  return res
+}
+
 const partyFromName = (name) => {
   const m = /\(([^)]+)\)\s*$/.exec(name ?? '')
   return m ? m[1] : null
@@ -63,10 +81,11 @@ const stripParty = (name) => (name ? String(name).replace(/\s*\([^)]*\)\s*$/, ''
 const scoreTone = (score) => (score >= 70 ? 'good' : score >= 55 ? 'watch' : 'risk')
 
 // ---------------------------------------------------------------------------
-// Normalizers: turn whatever the API returns into one predictable row shape
+// Normalizers
 // ---------------------------------------------------------------------------
 const normalizeGovernor = (g, i) => ({
   _key: g?.id ?? g?._id ?? g?.slug ?? `gov-${i}`,
+  recordId: extractRecordId(g),
   name: g?.name ?? g?.governor ?? g?.governor_name ?? '—',
   position: 'Governor',
   party: g?.party ?? partyFromName(g?.governor) ?? '—',
@@ -75,13 +94,13 @@ const normalizeGovernor = (g, i) => ({
 })
 
 const normalizeConstituency = (c, i) => {
-  // Handle mp field that could be string or object { name, party }
   const rawMp = c?.mp ?? c?.mp_name
   const mpName = typeof rawMp === 'object' ? rawMp?.name : rawMp
   const mpParty = typeof rawMp === 'object' ? rawMp?.party : undefined
 
   return {
     _key: c?.slug ?? c?.constituency_slug ?? c?.id ?? c?._id ?? `const-${i}`,
+    recordId: c?.slug ?? extractRecordId(c),
     name: c?.name ?? c?.constituency ?? '—',
     mp: stripParty(mpName) ?? '—',
     party: c?.party ?? mpParty ?? partyFromName(mpName) ?? '—',
@@ -91,52 +110,73 @@ const normalizeConstituency = (c, i) => {
   }
 }
 
-const normalizeFinancial = (r, i) => ({
-  _key: r?.id ?? r?._id ?? `fin-${i}`,
-  fy: clean(r?.fy ?? r?.fy_display ?? r?.financial_year ?? r?.financialYear) ?? 'Unknown',
-  // Handle pivoted format from /governor/finances
-  budget: r?.budget ?? r?.amountKshb ?? r?.budget_kshb ??
-          (r?.equitable_share_kshb ? r.equitable_share_kshb + (r.conditional_grants_kshb || 0) + (r.osr_kshb || 0) : null),
-  expenditure: r?.expenditure ?? r?.exp ?? r?.expenditure_kshb ?? r?.total_expenditure_kshb ?? null,
-  // Also include pivoted fields for display
-  equitableShare: r?.equitable_share_kshb ?? null,
-  conditionalGrants: r?.conditional_grants_kshb ?? null,
-  osr: r?.osr_kshb ?? null,
-  development: r?.development_kshb ?? null,
-  recurrent: r?.recurrent_kshb ?? null,
-})
+const normalizeFinancial = (r, i) => {
+  const recordId = extractRecordId(r)
+  const fy = clean(r?.fy ?? r?.fy_display ?? r?.financial_year ?? r?.financialYear) ?? 'Unknown'
+  const equitableShare = numOrNull(r?.equitable_share_kshb ?? r?.equitableShare ?? r?.equitable_share)
+  const conditionalGrants = numOrNull(r?.conditional_grants_kshb ?? r?.conditionalGrants ?? r?.conditional_grants)
+  const osr = numOrNull(r?.osr_kshb ?? r?.osr ?? r?.own_source_revenue_kshb)
+  const development = numOrNull(r?.development_kshb ?? r?.development ?? r?.development_expenditure_kshb)
+  const recurrent = numOrNull(r?.recurrent_kshb ?? r?.recurrent ?? r?.recurrent_expenditure_kshb)
+  const expenditure = numOrNull(
+    r?.expenditure ?? r?.exp ?? r?.expenditure_kshb ?? r?.total_expenditure_kshb ?? r?.total_expenditure
+  )
 
-const normalizeAudit = (r, i) => ({
-  _key: r?.id ?? r?._id ?? `audit-${i}`,
-  entity: clean(r?.entity ?? r?.constituency ?? r?.governor ?? r?.county) ?? 'Unknown',
-  category: clean(r?.category ?? r?.finding_type) ?? 'Unknown',
-  fy: clean(r?.fy_display ?? r?.financial_year ?? r?.financialYear) ?? 'Unknown',
-  amount: r?.amount_flagged_kshm ?? r?.amountKshm ?? r?.amount ?? null,
-  severity: clean(r?.severity ?? r?.finding_type) ?? '—',
-})
+  const computedBudget =
+    equitableShare != null || conditionalGrants != null || osr != null
+      ? (equitableShare || 0) + (conditionalGrants || 0) + (osr || 0)
+      : null
 
-const normalizeDepartment = (r, i) => ({
-  _key: r?.id ?? r?._id ?? `dept-${i}-${r?.department ?? ''}`,
-  department: clean(r?.department) ?? 'Unknown',
-  fy: clean(r?.financialYear ?? r?.financial_year ?? r?.fy) ?? 'Unknown',
-  budget: r?.approvedBudgetKshm ?? r?.budgetKshm ?? r?.budget_kshm ?? null,
-  absorption: r?.absorptionRate ?? r?.absorption_rate ?? null,
-  status: clean(r?.status) ?? '—',
-})
+  return {
+    _key: recordId ?? `${fy}-${i}`,
+    recordId: recordId ?? fy,
+    fy,
+    budget: numOrNull(r?.budget ?? r?.amountKshb ?? r?.budget_kshb) ?? computedBudget,
+    expenditure,
+    equitableShare,
+    conditionalGrants,
+    osr,
+    development,
+    recurrent,
+  }
+}
 
-// Allocations arrive either flat (one row per constituency per FY) or already
-// wide (one row per FY). Normalize both into { fy, values: { [constituency]: amount } }.
+const normalizeAudit = (r, i) => {
+  const recordId = extractRecordId(r)
+  return {
+    _key: recordId ?? `audit-${i}`,
+    recordId,
+    entity: clean(r?.entity ?? r?.constituency ?? r?.governor ?? r?.county) ?? 'Unknown',
+    category: clean(r?.category ?? r?.finding_type) ?? 'Unknown',
+    fy: clean(r?.fy_display ?? r?.financial_year ?? r?.financialYear) ?? 'Unknown',
+    amount: r?.amount_flagged_kshm ?? r?.amountKshm ?? r?.amount ?? null,
+    severity: clean(r?.severity ?? r?.finding_type) ?? '—',
+  }
+}
+
+const normalizeDepartment = (r, i) => {
+  const recordId = extractRecordId(r)
+  return {
+    _key: recordId ?? `dept-${i}-${r?.department ?? ''}`,
+    recordId,
+    department: clean(r?.department) ?? 'Unknown',
+    fy: clean(r?.financialYear ?? r?.financial_year ?? r?.fy) ?? 'Unknown',
+    budget: r?.approvedBudgetKshm ?? r?.budgetKshm ?? r?.budget_kshm ?? null,
+    absorption: r?.absorptionRate ?? r?.absorption_rate ?? null,
+    status: clean(r?.status) ?? '—',
+  }
+}
+
 const META_KEYS = new Set(['_id', 'id', 'fy', 'fy_key', 'fy_display', 'financial_year', 'financialYear'])
 
-// Helper to convert slug to proper constituency name for chart keys
 const slugToChartKey = (slug) => {
   const map = {
-    'kieni': 'Kieni',
-    'mathira': 'Mathira',
-    'othaya': 'Othaya',
-    'tetu': 'Tetu',
-    'mukurweini': 'Mukurwe-ini',
-    'nyeri_town': 'Nyeri Town',
+    kieni: 'Kieni',
+    mathira: 'Mathira',
+    othaya: 'Othaya',
+    tetu: 'Tetu',
+    mukurweini: 'Mukurwe-ini',
+    nyeri_town: 'Nyeri Town',
   }
   return map[slug] || slug
 }
@@ -150,28 +190,29 @@ const normalizeAllocations = (rows) => {
     const byFy = new Map()
     rows.forEach((r) => {
       const fy = clean(r?.fy_display ?? r?.fy ?? r?.financial_year ?? r?.fy_key) ?? 'Unknown'
-      // Handle both slug and name
       const rawName = clean(r?.constituency ?? r?.constituency_name ?? r?.constituency_slug) ?? 'Unknown'
       const name = slugToChartKey(rawName)
       const amount = r?.amount_kshm ?? r?.amountKshm
-      if (!byFy.has(fy)) byFy.set(fy, { _key: fy, fy, values: {} })
+      if (!byFy.has(fy)) byFy.set(fy, { _key: fy, recordId: fy, fy, values: {} })
       byFy.get(fy).values[name] = amount
     })
     return [...byFy.values()].sort((a, b) => String(b.fy).localeCompare(String(a.fy)))
   }
 
-  return rows.map((r, i) => ({
-    _key: r?.id ?? r?._id ?? r?.fy ?? `alloc-${i}`,
-    fy: clean(r?.fy ?? r?.fy_display ?? r?.financial_year) ?? 'Unknown',
-    values: Object.fromEntries(Object.entries(r ?? {}).filter(([k]) => !META_KEYS.has(k))),
-  }))
+  return rows.map((r, i) => {
+    const recordId = extractRecordId(r)
+    return {
+      _key: recordId ?? r?.fy ?? `alloc-${i}`,
+      recordId: recordId ?? r?.fy,
+      fy: clean(r?.fy ?? r?.fy_display ?? r?.financial_year) ?? 'Unknown',
+      values: Object.fromEntries(Object.entries(r ?? {}).filter(([k]) => !META_KEYS.has(k))),
+    }
+  })
 }
 
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
-// Keying by entity remounts the inner component when the tab changes, so rows
-// fetched for one entity are never rendered with another entity's renderer.
 export default function AdminDataManagement({ entity }) {
   return <AdminDataManagementInner key={entity} entity={entity} />
 }
@@ -182,7 +223,6 @@ function AdminDataManagementInner({ entity }) {
   const singularTitle = config?.singular ?? 'Record'
   const lowerTitle = title.toLowerCase()
 
-  // CRUD modal state
   const [isAddModalOpen, setIsAddModalOpen] = useState(false)
   const [isEditModalOpen, setIsEditModalOpen] = useState(false)
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false)
@@ -194,22 +234,19 @@ function AdminDataManagementInner({ entity }) {
   const [toasts, setToasts] = useState([])
   const [searchQuery, setSearchQuery] = useState('')
 
-  // Use shared async data hook with 10-minute cache (matching backend TTL)
-  // Leaders entity is special - fetches from multiple endpoints
   const cacheKey = `admin-${entity}`
   const { data, isLoading, error, refresh } = useSharedAsyncData(cacheKey, async () => {
-    // Leaders: fetch governor + constituencies + scores
+    const token = localStorage.getItem('authToken')
+    const headers = {}
+    if (token) headers['Authorization'] = `Bearer ${token}`
+
+    const getJson = async (path) => {
+      const res = await fetch(`${APIService.baseURL}${path}`, { headers })
+      if (!res.ok) throw new Error(`${path} returned HTTP ${res.status}`)
+      return unwrap(await res.json())
+    }
+
     if (entity === 'leaders') {
-      const token = localStorage.getItem('authToken')
-      const headers = {}
-      if (token) headers['Authorization'] = `Bearer ${token}`
-
-      const getJson = async (path) => {
-        const res = await fetch(`${APIService.baseURL}${path}`, { headers })
-        if (!res.ok) throw new Error(`${path} returned HTTP ${res.status}`)
-        return unwrap(await res.json())
-      }
-
       const [govResult, constResult, govScoreResult] = await Promise.allSettled([
         getJson('/governor/'),
         getJson('/constituency/'),
@@ -247,17 +284,17 @@ function AdminDataManagementInner({ entity }) {
         }
       }
 
-      // Fetch MP scores in parallel for each constituency
       const constituencyScores = {}
       if (constituencies.length > 0) {
         const scorePromises = constituencies
-          .filter(c => c?.slug)
-          .map(c => getJson(`/constituency/${c.slug}/score`)
-            .then(res => ({ slug: c.slug, score: (res?.data ?? res)?.score }))
-            .catch(() => ({ slug: c.slug, score: null }))
+          .filter((c) => c?.slug)
+          .map((c) =>
+            getJson(`/constituency/${c.slug}/score`)
+              .then((res) => ({ slug: c.slug, score: (res?.data ?? res)?.score }))
+              .catch(() => ({ slug: c.slug, score: null }))
           )
         const scoreResults = await Promise.all(scorePromises)
-        scoreResults.forEach(r => {
+        scoreResults.forEach((r) => {
           if (r.slug && r.score != null) {
             constituencyScores[r.slug] = r.score
           }
@@ -268,31 +305,19 @@ function AdminDataManagementInner({ entity }) {
         governors,
         constituencies,
         governorScore,
-        constituencyScores
+        constituencyScores,
       }
     }
 
-    // Other entities: single endpoint
-    const token = localStorage.getItem('authToken')
-    const headers = {}
-    if (token) headers['Authorization'] = `Bearer ${token}`
+    return getJson(endpoints[entity])
+  }, { cacheTime: 10 * 60 * 1000 })
 
-    const res = await fetch(`${APIService.baseURL}${endpoints[entity]}`, { headers })
-    if (!res.ok) throw new Error(`${endpoints[entity]} returned HTTP ${res.status}`)
-
-    const json = await res.json()
-    return unwrap(json)
-  }, { cacheTime: 10 * 60 * 1000 }) // 10 min cache to match backend
-
-  // Post-process data based on entity type
   const processedData = useMemo(() => {
     if (!data) return []
 
-    let rows = []
-
     if (entity === 'leaders') {
       const { governors, constituencies, governorScore, constituencyScores } = data
-      rows = [
+      return [
         ...governors.map((g, i) => {
           const n = normalizeGovernor(g, i)
           return {
@@ -313,75 +338,94 @@ function AdminDataManagementInner({ entity }) {
           }
         }),
       ]
-      return rows
     }
 
-    const raw = data
     switch (entity) {
       case 'constituencies':
-        rows = toArray(raw, 'constituencies').map(normalizeConstituency)
-        break
+        return toArray(data, 'constituencies').map(normalizeConstituency)
       case 'financial':
-        rows = toArray(raw, 'finances', 'financial_data', 'years').map(normalizeFinancial)
-        break
-      case 'allocations':
-        const allocData = toArray(raw, 'allocations') || (Array.isArray(raw) ? raw : [])
-        rows = normalizeAllocations(allocData)
-        break
+        return toArray(data, 'finances', 'financial_data', 'years').map(normalizeFinancial)
+      case 'allocations': {
+        const allocData = toArray(data, 'allocations') || (Array.isArray(data) ? data : [])
+        return normalizeAllocations(allocData)
+      }
       case 'audit':
-        rows = toArray(raw, 'audit_findings', 'findings').map(normalizeAudit)
-        break
+        return toArray(data, 'audit_findings', 'findings').map(normalizeAudit)
       case 'departments':
-        rows = toArray(raw, 'departments').map(normalizeDepartment)
-        break
+        return toArray(data, 'departments').map(normalizeDepartment)
       default:
         return []
     }
-    return rows
   }, [data, entity])
 
   const retry = useCallback(() => refresh(), [refresh])
 
-  // Toast helpers
   const showToast = useCallback((type, message) => {
     const id = Date.now()
-    setToasts(prev => [...prev, { id, type, message }])
+    setToasts((prev) => [...prev, { id, type, message }])
     if (type !== 'error') {
-      setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), 5000)
+      setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 5000)
     }
   }, [])
 
   const dismissToast = useCallback((id) => {
-    setToasts(prev => prev.filter(t => t.id !== id))
+    setToasts((prev) => prev.filter((t) => t.id !== id))
   }, [])
 
-  // Get empty form state for each entity type
-  const getEmptyForm = useCallback((entity) => {
+  const getEmptyForm = useCallback((entityType) => {
     const forms = {
       constituencies: { name: '', county: 'Nyeri', slug: '' },
-      financial: { fy: '', equitable_share_kshb: '', conditional_grants_kshb: '', osr_kshb: '', expenditure_kshb: '', development_kshb: '', recurrent_kshb: '' },
+      financial: {
+        fy: '',
+        equitable_share_kshb: '',
+        conditional_grants_kshb: '',
+        osr_kshb: '',
+        expenditure_kshb: '',
+        development_kshb: '',
+        recurrent_kshb: '',
+      },
       allocations: { fy: '', constituency: '', amount_kshm: '' },
-      audit: { entity: '', category: '', fy: '', amount_flagged_kshm: '', severity: 'Medium', finding_type: 'Misappropriation' },
-      departments: { department: '', financial_year: '', approved_budget_kshm: '', absorption_rate: '', status: 'On Track' },
+      audit: {
+        entity: '',
+        category: '',
+        fy: '',
+        amount_flagged_kshm: '',
+        severity: 'Medium',
+        finding_type: 'Misappropriation',
+      },
+      departments: {
+        department: '',
+        financial_year: '',
+        approved_budget_kshm: '',
+        absorption_rate: '',
+        status: 'On Track',
+      },
     }
-    return forms[entity] || {}
+    return forms[entityType] || {}
   }, [])
 
-  // Normalize form data for API
-  const normalizeFormForApi = useCallback((entity, data, isUpdate = false) => {
-    const normalized = { ...data }
-    switch (entity) {
+  const normalizeFormForApi = useCallback((entityType, rawData, isUpdate = false) => {
+    const normalized = { ...rawData }
+    switch (entityType) {
       case 'constituencies':
         if (!isUpdate) {
-          normalized.slug = data.name.toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_]/g, '')
+          normalized.slug = rawData.name.toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_]/g, '')
         }
         break
-      case 'financial':
-        // Convert to numbers
-        ;['equitable_share_kshb', 'conditional_grants_kshb', 'osr_kshb', 'expenditure_kshb', 'development_kshb', 'recurrent_kshb'].forEach(k => {
-          if (normalized[k]) normalized[k] = parseFloat(normalized[k])
+      case 'financial': {
+        const cleanFy = String(normalized.fy ?? '').trim()
+        normalized.fy = cleanFy
+        normalized.financial_year = cleanFy
+        ;['equitable_share_kshb', 'conditional_grants_kshb', 'osr_kshb', 'expenditure_kshb', 'development_kshb', 'recurrent_kshb'].forEach((k) => {
+          if (normalized[k] === '' || normalized[k] == null) {
+            normalized[k] = null
+          } else {
+            const parsed = parseFloat(normalized[k])
+            normalized[k] = Number.isFinite(parsed) ? parsed : null
+          }
         })
         break
+      }
       case 'allocations':
         normalized.amount_kshm = parseFloat(normalized.amount_kshm)
         break
@@ -396,36 +440,34 @@ function AdminDataManagementInner({ entity }) {
     return normalized
   }, [])
 
-  // Validate form
-  const validateForm = useCallback((entity, data) => {
+  const validateForm = useCallback((entityType, rawData) => {
     const errors = {}
-    switch (entity) {
+    switch (entityType) {
       case 'constituencies':
-        if (!data.name?.trim()) errors.name = 'Name is required'
+        if (!rawData.name?.trim()) errors.name = 'Name is required'
         break
       case 'financial':
-        if (!data.fy?.trim()) errors.fy = 'Financial year is required'
+        if (!rawData.fy?.trim()) errors.fy = 'Financial year is required'
         break
       case 'allocations':
-        if (!data.fy?.trim()) errors.fy = 'Financial year is required'
-        if (!data.constituency?.trim()) errors.constituency = 'Constituency is required'
-        if (!data.amount_kshm) errors.amount_kshm = 'Amount is required'
+        if (!rawData.fy?.trim()) errors.fy = 'Financial year is required'
+        if (!rawData.constituency?.trim()) errors.constituency = 'Constituency is required'
+        if (!rawData.amount_kshm) errors.amount_kshm = 'Amount is required'
         break
       case 'audit':
-        if (!data.entity?.trim()) errors.entity = 'Entity is required'
-        if (!data.category?.trim()) errors.category = 'Category is required'
-        if (!data.fy?.trim()) errors.fy = 'Financial year is required'
+        if (!rawData.entity?.trim()) errors.entity = 'Entity is required'
+        if (!rawData.category?.trim()) errors.category = 'Category is required'
+        if (!rawData.fy?.trim()) errors.fy = 'Financial year is required'
         break
       case 'departments':
-        if (!data.department?.trim()) errors.department = 'Department is required'
-        if (!data.financial_year?.trim()) errors.financial_year = 'Financial year is required'
+        if (!rawData.department?.trim()) errors.department = 'Department is required'
+        if (!rawData.financial_year?.trim()) errors.financial_year = 'Financial year is required'
         break
     }
     setFormErrors(errors)
     return Object.keys(errors).length === 0
   }, [])
 
-  // CRUD handlers
   const handleAddClick = useCallback(() => {
     if (entity === 'leaders') {
       showToast('info', 'Leaders data is derived from Governor and Constituencies. Edit those entities directly.')
@@ -447,10 +489,20 @@ function AdminDataManagementInner({ entity }) {
       return
     }
     setSelectedRecord(record)
-    // Pre-populate form with record data
-    const formValues = { ...record }
-    // Remove internal keys
+    const formValues =
+      entity === 'financial'
+        ? {
+            fy: record.fy === 'Unknown' ? '' : record.fy,
+            equitable_share_kshb: record.equitableShare ?? '',
+            conditional_grants_kshb: record.conditionalGrants ?? '',
+            osr_kshb: record.osr ?? '',
+            expenditure_kshb: record.expenditure ?? '',
+            development_kshb: record.development ?? '',
+            recurrent_kshb: record.recurrent ?? '',
+          }
+        : { ...record }
     delete formValues._key
+    delete formValues.recordId
     setFormData(formValues)
     setFormErrors({})
     setIsEditModalOpen(true)
@@ -467,13 +519,12 @@ function AdminDataManagementInner({ entity }) {
 
   const handleFormChange = useCallback((e) => {
     const { name, value, type, checked } = e.target
-    setFormData(prev => ({
+    setFormData((prev) => ({
       ...prev,
-      [name]: type === 'checkbox' ? checked : value
+      [name]: type === 'checkbox' ? checked : value,
     }))
-    // Clear error for this field
     if (formErrors[name]) {
-      setFormErrors(prev => ({ ...prev, [name]: null }))
+      setFormErrors((prev) => ({ ...prev, [name]: null }))
     }
   }, [formErrors])
 
@@ -485,121 +536,112 @@ function AdminDataManagementInner({ entity }) {
     const normalizedData = normalizeFormForApi(entity, formData, isEditModalOpen)
 
     try {
-      let result
       if (isEditModalOpen && selectedRecord) {
-        // Update
+        const targetId = selectedRecord.recordId ?? selectedRecord._key
+        let res
         switch (entity) {
           case 'constituencies':
-            result = await APIService.updateConstituency(selectedRecord._key, normalizedData)
+            res = await APIService.updateConstituency(targetId, normalizedData)
             break
           case 'financial':
-            result = await APIService.updateFinance(selectedRecord._key, normalizedData)
+            res = await APIService.updateFinance(targetId, normalizedData)
             break
           case 'allocations':
-            result = await APIService.updateAllocation(selectedRecord._key, normalizedData)
+            res = await APIService.updateAllocation(targetId, normalizedData)
             break
           case 'audit':
-            result = await APIService.updateCountyAuditFinding(selectedRecord._key, normalizedData)
+            res = await APIService.updateCountyAuditFinding(targetId, normalizedData)
             break
           case 'departments':
-            result = await APIService.updateDepartment(selectedRecord._key, normalizedData)
+            res = await APIService.updateDepartment(targetId, normalizedData)
             break
         }
+        assertApiSuccess(res, 'Failed to update record')
         showToast('success', 'Record updated successfully')
       } else {
-        // Create
+        let res
         switch (entity) {
           case 'constituencies':
-            result = await APIService.createConstituency(normalizedData)
+            res = await APIService.createConstituency(normalizedData)
             break
           case 'financial':
-            result = await APIService.createFinance(normalizedData)
+            res = await APIService.createFinance(normalizedData)
             break
           case 'allocations':
-            result = await APIService.createAllocation(normalizedData)
+            res = await APIService.createAllocation(normalizedData)
             break
           case 'audit':
-            result = await APIService.createCountyAuditFinding(normalizedData)
+            res = await APIService.createCountyAuditFinding(normalizedData)
             break
           case 'departments':
-            result = await APIService.createDepartment(normalizedData)
+            res = await APIService.createDepartment(normalizedData)
             break
         }
+        assertApiSuccess(res, 'Failed to create record')
         showToast('success', 'Record created successfully')
       }
 
-      // Close modals and refresh data
       setIsAddModalOpen(false)
       setIsEditModalOpen(false)
       setSelectedRecord(null)
       setFormData({})
-      setReloadKey(k => k + 1)
+      await refresh()
     } catch (err) {
       console.error(`Error ${isEditModalOpen ? 'updating' : 'creating'} ${entity}:`, err)
       showToast('error', `Failed to ${isEditModalOpen ? 'update' : 'create'} record: ${err.message}`)
     } finally {
       setSubmitting(false)
     }
-  }, [entity, formData, isEditModalOpen, selectedRecord, normalizeFormForApi, validateForm, showToast])
+  }, [entity, formData, isEditModalOpen, selectedRecord, normalizeFormForApi, validateForm, showToast, refresh])
 
   const handleDeleteConfirm = useCallback(async () => {
     if (!selectedRecord) return
 
     setSubmitting(true)
+    const targetId = selectedRecord.recordId ?? selectedRecord._key
     try {
+      let res
       switch (entity) {
         case 'constituencies':
-          await APIService.deleteConstituency(selectedRecord._key)
+          res = await APIService.deleteConstituency(targetId)
           break
         case 'financial':
-          await APIService.deleteFinance(selectedRecord._key)
+          res = await APIService.deleteFinance(targetId)
           break
         case 'allocations':
-          await APIService.deleteAllocation(selectedRecord._key)
+          res = await APIService.deleteAllocation(targetId)
           break
         case 'audit':
-          await APIService.deleteCountyAuditFinding(selectedRecord._key)
+          res = await APIService.deleteCountyAuditFinding(targetId)
           break
         case 'departments':
-          await APIService.deleteDepartment(selectedRecord._key)
+          res = await APIService.deleteDepartment(targetId)
           break
       }
+      assertApiSuccess(res, 'Failed to delete record')
       showToast('success', 'Record deleted successfully')
       setIsDeleteModalOpen(false)
       setSelectedRecord(null)
-      setReloadKey(k => k + 1)
+      await refresh()
     } catch (err) {
       console.error(`Error deleting ${entity}:`, err)
       showToast('error', `Failed to delete record: ${err.message}`)
     } finally {
       setSubmitting(false)
     }
-  }, [entity, selectedRecord, showToast])
+  }, [entity, selectedRecord, showToast, refresh])
 
-  const closeAllModals = useCallback(() => {
-    setIsAddModalOpen(false)
-    setIsEditModalOpen(false)
-    setIsDeleteModalOpen(false)
-    setIsViewModalOpen(false)
-    setSelectedRecord(null)
-    setFormData({})
-    setFormErrors({})
-  }, [])
-
-  // Form rendering per entity (moved inside component for access to hooks/state)
-  const renderFormFields = useCallback((entity) => {
-    // Helper to get field-specific props
+  const renderFormFields = useCallback((entityType) => {
     const fieldProps = (name) => ({
       onChange: handleFormChange,
-      error: formErrors[name]
+      error: formErrors[name],
     })
 
-    // Leaders entity is read-only (derived from governor + constituencies)
-    if (entity === 'leaders') {
+    if (entityType === 'leaders') {
       return <p className="text-ink-muted">Leaders data is derived from Governor and Constituencies. Edit those entities directly to modify leader information.</p>
     }
 
-    switch (entity) {
+    switch (entityType) {
       case 'constituencies':
         return (
           <>
@@ -690,7 +732,6 @@ function AdminDataManagementInner({ entity }) {
     }
   }, [handleFormChange, formErrors, formData, isEditModalOpen])
 
-  // Filter data based on search query
   const filtered = useMemo(() => {
     if (!searchQuery) return processedData
     const needle = searchQuery.toLowerCase()
@@ -699,7 +740,6 @@ function AdminDataManagementInner({ entity }) {
 
   const { page, setPage, totalPages, pageItems } = usePagination(filtered, 8)
 
-  // Constituency columns for the allocations table come from the data itself.
   const allocationCols = useMemo(() => {
     if (entity !== 'allocations') return []
     const names = new Set()
@@ -756,30 +796,32 @@ function AdminDataManagementInner({ entity }) {
         </Card>
       ) : (
         <>
-          <Card className="p-2">
-            <Table
-              columns={getColumnsForEntity(entity, allocationCols)}
-              rows={pageItems}
-              keyField="_key"
-              renderRow={(row) => (
-                <>
-                  {renderCells(entity, row, allocationCols)}
-                  <td className="py-3 pr-2 pl-4">
-                    <div className="flex gap-1">
-                      <IconBtn icon={Eye} label="View" onClick={() => handleViewClick(row)} />
-                      <IconBtn icon={Pencil} label="Edit" onClick={() => handleEditClick(row)} />
-                      <IconBtn icon={Trash2} label="Delete" danger onClick={() => handleDeleteClick(row)} />
-                    </div>
-                  </td>
-                </>
-              )}
-            />
+          <Card className="p-2 overflow-hidden">
+            <div className="w-full overflow-x-auto">
+              <Table
+                columns={getColumnsForEntity(entity, allocationCols)}
+                rows={pageItems}
+                keyField="_key"
+                renderRow={(row) => (
+                  <>
+                    {renderCells(entity, row, allocationCols)}
+                    <td className="py-3 pr-2 pl-4 whitespace-nowrap sticky right-0 bg-white">
+                      <div className="flex items-center gap-1.5">
+                        <IconBtn icon={Eye} label="View" onClick={() => handleViewClick(row)} />
+                        <IconBtn icon={Pencil} label="Edit" onClick={() => handleEditClick(row)} />
+                        <IconBtn icon={Trash2} label="Delete" danger onClick={() => handleDeleteClick(row)} />
+                      </div>
+                    </td>
+                  </>
+                )}
+              />
+            </div>
           </Card>
           <Pagination page={page} totalPages={totalPages} onChange={setPage} />
         </>
       )}
 
-      {/* Modals */}
+      {/* Add Modal */}
       <Modal
         isOpen={isAddModalOpen}
         onClose={() => setIsAddModalOpen(false)}
@@ -800,6 +842,7 @@ function AdminDataManagementInner({ entity }) {
         </form>
       </Modal>
 
+      {/* Edit Modal */}
       <Modal
         isOpen={isEditModalOpen}
         onClose={() => { setIsEditModalOpen(false); setSelectedRecord(null); }}
@@ -820,6 +863,7 @@ function AdminDataManagementInner({ entity }) {
         </form>
       </Modal>
 
+      {/* Delete Modal */}
       <Modal
         isOpen={isDeleteModalOpen}
         onClose={() => { setIsDeleteModalOpen(false); setSelectedRecord(null); }}
@@ -843,6 +887,7 @@ function AdminDataManagementInner({ entity }) {
         </div>
       </Modal>
 
+      {/* View Modal */}
       <Modal
         isOpen={isViewModalOpen}
         onClose={() => { setIsViewModalOpen(false); setSelectedRecord(null); }}
@@ -871,9 +916,6 @@ function AdminDataManagementInner({ entity }) {
   )
 }
 
-// ---------------------------------------------------------------------------
-// Entity-specific table config
-// ---------------------------------------------------------------------------
 function getColumnsForEntity(entity, allocationCols) {
   switch (entity) {
     case 'leaders':
@@ -929,21 +971,21 @@ function renderCells(entity, row, allocationCols) {
     case 'financial':
       return (
         <>
-          <td className="py-3 pr-4 font-medium text-ink">{row.fy}</td>
-          <td className="py-3 pr-4 text-ink-muted">{fmtNum(row.equitableShare)}</td>
-          <td className="py-3 pr-4 text-ink-muted">{fmtNum(row.conditionalGrants)}</td>
-          <td className="py-3 pr-4 text-ink-muted">{fmtNum(row.osr)}</td>
-          <td className="py-3 pr-4 text-ink-muted">{fmtNum(row.expenditure)}</td>
-          <td className="py-3 pr-4 text-ink-muted">{fmtNum(row.development)}</td>
-          <td className="py-3 pr-4 text-ink-muted">{fmtNum(row.recurrent)}</td>
+          <td className="py-3 pr-4 font-medium text-ink whitespace-nowrap">{row.fy}</td>
+          <td className="py-3 pr-4 text-ink-muted whitespace-nowrap">{fmtNum(row.equitableShare)}</td>
+          <td className="py-3 pr-4 text-ink-muted whitespace-nowrap">{fmtNum(row.conditionalGrants)}</td>
+          <td className="py-3 pr-4 text-ink-muted whitespace-nowrap">{fmtNum(row.osr)}</td>
+          <td className="py-3 pr-4 text-ink-muted whitespace-nowrap">{fmtNum(row.expenditure)}</td>
+          <td className="py-3 pr-4 text-ink-muted whitespace-nowrap">{fmtNum(row.development)}</td>
+          <td className="py-3 pr-4 text-ink-muted whitespace-nowrap">{fmtNum(row.recurrent)}</td>
         </>
       )
     case 'allocations':
       return (
         <>
-          <td className="py-3 pr-4 font-medium text-ink">{row.fy}</td>
+          <td className="py-3 pr-4 font-medium text-ink whitespace-nowrap">{row.fy}</td>
           {allocationCols.map((name) => (
-            <td key={name} className="py-3 pr-4 text-ink-muted">
+            <td key={name} className="py-3 pr-4 text-ink-muted whitespace-nowrap">
               {fmtNum(row.values?.[name])}
             </td>
           ))}
@@ -956,8 +998,8 @@ function renderCells(entity, row, allocationCols) {
         <>
           <td className="py-3 pr-4 font-medium text-ink">{row.entity}</td>
           <td className="py-3 pr-4 text-ink-muted">{row.category}</td>
-          <td className="py-3 pr-4 text-ink-muted">{row.fy}</td>
-          <td className="py-3 pr-4 text-ink-muted">{fmtNum(row.amount)}</td>
+          <td className="py-3 pr-4 text-ink-muted whitespace-nowrap">{row.fy}</td>
+          <td className="py-3 pr-4 text-ink-muted whitespace-nowrap">{fmtNum(row.amount)}</td>
           <td className="py-3 pr-4">
             <Badge tone={tone}>{row.severity}</Badge>
           </td>
@@ -968,9 +1010,9 @@ function renderCells(entity, row, allocationCols) {
       return (
         <>
           <td className="py-3 pr-4 font-medium text-ink">{row.department}</td>
-          <td className="py-3 pr-4 text-ink-muted">{row.fy}</td>
-          <td className="py-3 pr-4 text-ink-muted">{fmtNum(row.budget)}</td>
-          <td className="py-3 pr-4 text-ink-muted">{row.absorption == null ? '—' : `${row.absorption}%`}</td>
+          <td className="py-3 pr-4 text-ink-muted whitespace-nowrap">{row.fy}</td>
+          <td className="py-3 pr-4 text-ink-muted whitespace-nowrap">{fmtNum(row.budget)}</td>
+          <td className="py-3 pr-4 text-ink-muted whitespace-nowrap">{row.absorption == null ? '—' : `${row.absorption}%`}</td>
           <td className="py-3 pr-4">
             <Badge tone={row.status === 'On Track' ? 'good' : row.status === 'Behind' ? 'watch' : 'risk'}>
               {row.status}
@@ -988,26 +1030,52 @@ function IconBtn({ icon: Icon, label, danger, onClick }) {
     <button
       type="button"
       title={label}
+      aria-label={label}
       onClick={onClick}
-      className={`p-1.5 rounded hover:bg-ink/5 ${danger ? 'text-clay-500' : 'text-ink-muted'}`}
+      className={`inline-flex items-center justify-center shrink-0 w-7 h-7 rounded border border-transparent hover:border-ink/15 hover:bg-ink/5 transition-colors ${
+        danger ? 'text-red-600 hover:bg-red-50' : 'text-ink hover:bg-ink/5'
+      }`}
     >
-      <Icon size={14} />
+      <Icon size={15} strokeWidth={2} />
     </button>
   )
+}
+
+const VIEW_LABELS = {
+  fy: 'Financial Year',
+  budget: 'Total Budget (KShB)',
+  expenditure: 'Total Expenditure (KShB)',
+  equitableShare: 'Equitable Share (KShB)',
+  conditionalGrants: 'Conditional Grants (KShB)',
+  osr: 'Own Source Revenue (KShB)',
+  development: 'Development (KShB)',
+  recurrent: 'Recurrent (KShB)',
 }
 
 function renderViewDetails(entity, record) {
   const fields = { ...record }
   delete fields._key
+  delete fields.recordId
 
   return (
     <dl className="grid grid-cols-2 gap-4 text-sm">
-      {Object.entries(fields).map(([key, value]) => (
-        <div key={key} className="col-span-1">
-          <dt className="text-ink-muted">{key.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase())}</dt>
-          <dd className="font-medium text-ink">{value == null || value === '' ? '—' : String(value)}</dd>
-        </div>
-      ))}
+      {Object.entries(fields).map(([key, value]) => {
+        const label =
+          VIEW_LABELS[key] ||
+          key.replace(/([A-Z])/g, ' $1').replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
+        const displayValue =
+          value == null || value === ''
+            ? '—'
+            : typeof value === 'object'
+              ? JSON.stringify(value)
+              : String(value)
+        return (
+          <div key={key} className="col-span-1">
+            <dt className="text-ink-muted">{label}</dt>
+            <dd className="font-medium text-ink">{displayValue}</dd>
+          </div>
+        )
+      })}
     </dl>
   )
 }
