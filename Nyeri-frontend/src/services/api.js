@@ -12,9 +12,17 @@ class APIService {
     const response = await fetch(`${this.baseURL}/auth/`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ admin_name: adminName, password })
+      body: JSON.stringify({
+        email: adminName,
+        admin_name: adminName,
+        password
+      })
     });
-    return response.json();
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.error || data.message || 'Invalid email or password');
+    }
+    return data;
   }
 
   static async forgotPassword(email) {
@@ -44,7 +52,7 @@ class APIService {
   }
 
   static async getCurrentUser() {
-    return this._authenticatedFetch('/auth/me')
+    return this._authenticatedFetch('/auth/me');
   }
 
   // Constituency endpoints
@@ -55,22 +63,22 @@ class APIService {
   }
 
   static async getConstituencyBySlug(slug) {
-    const response = await fetch(`${this.baseURL}/constituency/${slug}`);
+    const response = await fetch(`${this.baseURL}/constituency/${encodeURIComponent(slug)}`);
     return response.json();
   }
 
   static async getConstituencyAllocations(slug) {
-    const response = await fetch(`${this.baseURL}/constituency/allocations/${slug}`);
+    const response = await fetch(`${this.baseURL}/constituency/allocations/${encodeURIComponent(slug)}`);
     return response.json();
   }
 
   static async getConstituencyAuditFindings(slug) {
-    const response = await fetch(`${this.baseURL}/constituency/audit/${slug}`);
+    const response = await fetch(`${this.baseURL}/constituency/audit/${encodeURIComponent(slug)}`);
     return response.json();
   }
 
   static async getConstituencyScore(slug) {
-    const response = await fetch(`${this.baseURL}/constituency/${slug}/score`);
+    const response = await fetch(`${this.baseURL}/constituency/${encodeURIComponent(slug)}/score`);
     return response.json();
   }
 
@@ -94,7 +102,7 @@ class APIService {
       Promise.all(constituencies.map(c => this.getConstituencyScore(c.slug).catch(() => ({ score: null })))),
       Promise.all(constituencies.map(c => this.getConstituencyAllocations(c.slug).catch(() => ({ allocations: [] })))),
       Promise.all(constituencies.map(c => this.getConstituencyAuditFindings(c.slug).catch(() => ({ audit_findings: [] })))),
-      Promise.all(constituencies.map(c => this.getMPByConstituency(c.slug).catch(() => ({ }))))
+      Promise.all(constituencies.map(c => this.getMPByConstituency(c.slug).catch(() => ({}))))
     ]);
 
     return constituencies.map((c, i) => {
@@ -148,7 +156,7 @@ class APIService {
 
   // Get MP by constituency slug
   static async getMPByConstituency(slug) {
-    const response = await fetch(`${this.baseURL}/constituency/mps/${slug}`);
+    const response = await fetch(`${this.baseURL}/constituency/mps/${encodeURIComponent(slug)}`);
     return response.json();
   }
 
@@ -181,7 +189,7 @@ class APIService {
 
   // AI endpoints (examples)
   static async getMPRiskScore(constituencySlug) {
-    const response = await fetch(`${this.baseURL}/ai/mp/${constituencySlug}/risk_score`);
+    const response = await fetch(`${this.baseURL}/ai/mp/${encodeURIComponent(constituencySlug)}/risk_score`);
     return response.json();
   }
 
@@ -210,7 +218,7 @@ class APIService {
   }
 
   static async downloadConstituencyPDFReport(constituencySlug) {
-    const response = await fetch(`${this.baseURL}/reports/constituency/${constituencySlug}/pdf`);
+    const response = await fetch(`${this.baseURL}/reports/constituency/${encodeURIComponent(constituencySlug)}/pdf`);
     if (!response.ok) {
       const error = await response.json().catch(() => ({ error: 'Failed to generate report' }));
       throw new Error(error.error || error.details || 'Failed to generate constituency report');
@@ -240,13 +248,13 @@ class APIService {
   }
 
   static async getGNNAnomalies(constituencySlug) {
-    const response = await fetch(`${this.baseURL}/ai/mp/${constituencySlug}/gnn_anomalies`);
+    const response = await fetch(`${this.baseURL}/ai/mp/${encodeURIComponent(constituencySlug)}/gnn_anomalies`);
     return response.json();
   }
 
   // MP AI Anomalies
   static async getMPAIAnomalies(constituencySlug) {
-    const response = await fetch(`${this.baseURL}/ai/mp/${constituencySlug}/anomalies`);
+    const response = await fetch(`${this.baseURL}/ai/mp/${encodeURIComponent(constituencySlug)}/anomalies`);
     return response.json();
   }
 
@@ -277,7 +285,11 @@ class APIService {
       ...options,
       headers
     });
-    return response.json();
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.error || data.message || `Request failed with status ${response.status}`);
+    }
+    return data;
   }
 
   // =============================================================================
@@ -291,14 +303,14 @@ class APIService {
   }
 
   static async updateConstituency(slug, data) {
-    return this._authenticatedFetch(`/constituency/${slug}`, {
+    return this._authenticatedFetch(`/constituency/${encodeURIComponent(slug)}`, {
       method: 'PUT',
       body: JSON.stringify(data)
     });
   }
 
   static async deleteConstituency(slug) {
-    return this._authenticatedFetch(`/constituency/${slug}`, {
+    return this._authenticatedFetch(`/constituency/${encodeURIComponent(slug)}`, {
       method: 'DELETE'
     });
   }
@@ -314,14 +326,14 @@ class APIService {
   }
 
   static async updateMP(slug, data) {
-    return this._authenticatedFetch(`/constituency/mps/${slug}`, {
+    return this._authenticatedFetch(`/constituency/mps/${encodeURIComponent(slug)}`, {
       method: 'PUT',
       body: JSON.stringify(data)
     });
   }
 
   static async deleteMP(slug) {
-    return this._authenticatedFetch(`/constituency/mps/${slug}`, {
+    return this._authenticatedFetch(`/constituency/mps/${encodeURIComponent(slug)}`, {
       method: 'DELETE'
     });
   }
@@ -337,14 +349,14 @@ class APIService {
   }
 
   static async updateAllocation(allocationId, data) {
-    return this._authenticatedFetch(`/constituency/allocations/${allocationId}`, {
+    return this._authenticatedFetch(`/constituency/allocations/${encodeURIComponent(allocationId)}`, {
       method: 'PUT',
       body: JSON.stringify(data)
     });
   }
 
   static async deleteAllocation(allocationId) {
-    return this._authenticatedFetch(`/constituency/allocations/${allocationId}`, {
+    return this._authenticatedFetch(`/constituency/allocations/${encodeURIComponent(allocationId)}`, {
       method: 'DELETE'
     });
   }
@@ -360,14 +372,14 @@ class APIService {
   }
 
   static async updateConstituencyAuditFinding(findingId, data) {
-    return this._authenticatedFetch(`/constituency/audit/${findingId}`, {
+    return this._authenticatedFetch(`/constituency/audit/${encodeURIComponent(findingId)}`, {
       method: 'PUT',
       body: JSON.stringify(data)
     });
   }
 
   static async deleteConstituencyAuditFinding(findingId) {
-    return this._authenticatedFetch(`/constituency/audit/${findingId}`, {
+    return this._authenticatedFetch(`/constituency/audit/${encodeURIComponent(findingId)}`, {
       method: 'DELETE'
     });
   }
@@ -406,14 +418,14 @@ class APIService {
   }
 
   static async updateFinance(financeId, data) {
-    return this._authenticatedFetch(`/governor/finances/${financeId}`, {
+    return this._authenticatedFetch(`/governor/finances/${encodeURIComponent(financeId)}`, {
       method: 'PUT',
       body: JSON.stringify(data)
     });
   }
 
   static async deleteFinance(financeId) {
-    return this._authenticatedFetch(`/governor/finances/${financeId}`, {
+    return this._authenticatedFetch(`/governor/finances/${encodeURIComponent(financeId)}`, {
       method: 'DELETE'
     });
   }
@@ -429,14 +441,14 @@ class APIService {
   }
 
   static async updateDepartment(deptId, data) {
-    return this._authenticatedFetch(`/governor/departments/${deptId}`, {
+    return this._authenticatedFetch(`/governor/departments/${encodeURIComponent(deptId)}`, {
       method: 'PUT',
       body: JSON.stringify(data)
     });
   }
 
   static async deleteDepartment(deptId) {
-    return this._authenticatedFetch(`/governor/departments/${deptId}`, {
+    return this._authenticatedFetch(`/governor/departments/${encodeURIComponent(deptId)}`, {
       method: 'DELETE'
     });
   }
@@ -452,14 +464,14 @@ class APIService {
   }
 
   static async updateCountyAuditFinding(auditId, data) {
-    return this._authenticatedFetch(`/governor/audit/${auditId}`, {
+    return this._authenticatedFetch(`/governor/audit/${encodeURIComponent(auditId)}`, {
       method: 'PUT',
       body: JSON.stringify(data)
     });
   }
 
   static async deleteCountyAuditFinding(auditId) {
-    return this._authenticatedFetch(`/governor/audit/${auditId}`, {
+    return this._authenticatedFetch(`/governor/audit/${encodeURIComponent(auditId)}`, {
       method: 'DELETE'
     });
   }
@@ -468,75 +480,78 @@ class APIService {
   // Dataset Upload
   // =============================================================================
   static async uploadDataset(file, datasetType) {
-    const formData = new FormData()
-    formData.append('file', file)
-    formData.append('dataset_type', datasetType)
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('dataset_type', datasetType);
 
     const response = await fetch(`${this.baseURL}/dataset/upload`, {
       method: 'POST',
       body: formData
-    })
-    return response.json()
+    });
+    return response.json();
   }
 
   static async previewDataset(file, datasetType) {
-    const formData = new FormData()
-    formData.append('file', file)
-    formData.append('dataset_type', datasetType)
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('dataset_type', datasetType);
 
     const response = await fetch(`${this.baseURL}/dataset/preview`, {
       method: 'POST',
       body: formData
-    })
-    return response.json()
+    });
+    return response.json();
   }
 
   static async validateDataset(file, datasetType, county, financialYear) {
-    const formData = new FormData()
-    formData.append('file', file)
-    formData.append('dataset_type', datasetType)
-    formData.append('county', county)
-    formData.append('financial_year', financialYear)
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('dataset_type', datasetType);
+    formData.append('county', county);
+    formData.append('financial_year', financialYear);
 
     const response = await fetch(`${this.baseURL}/dataset/validate`, {
       method: 'POST',
       body: formData
-    })
-    return response.json()
+    });
+    return response.json();
   }
 
   static async importDataset(file, datasetType, county, financialYear) {
-    const formData = new FormData()
-    formData.append('file', file)
-    formData.append('dataset_type', datasetType)
-    formData.append('county', county)
-    formData.append('financial_year', financialYear)
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('dataset_type', datasetType);
+    formData.append('county', county);
+    formData.append('financial_year', financialYear);
 
     const response = await fetch(`${this.baseURL}/dataset/import`, {
       method: 'POST',
       body: formData
-    })
-    return response.json()
+    });
+    return response.json();
   }
 
   // =============================================================================
   // Admin Users
   // =============================================================================
   static async getAdminUsers() {
-    return this._authenticatedFetch('/admin/users')
+    return this._authenticatedFetch('/admin/users');
   }
 
-  static async createAdminUser(email) {
+  static async createAdminUser(emailOrPayload, password) {
+    const body = typeof emailOrPayload === 'string'
+      ? { email: emailOrPayload, ...(password !== undefined ? { password } : {}) }
+      : emailOrPayload;
     return this._authenticatedFetch('/admin/users', {
       method: 'POST',
-      body: JSON.stringify({ email })
-    })
+      body: JSON.stringify(body)
+    });
   }
 
   static async deleteAdminUser(email) {
     return this._authenticatedFetch(`/admin/users/${encodeURIComponent(email)}`, {
       method: 'DELETE'
-    })
+    });
   }
 }
 

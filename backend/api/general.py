@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from flask import Blueprint, request, jsonify
+from werkzeug.security import generate_password_hash
 from api.database.connection import get_db
 import logging
 import os
@@ -493,13 +494,15 @@ def get_admin_users():
             db.create_collection('admin_users')
             default_admin = {
                 "email": "karongo27@gmail.com",
+                "name": "karongo27",
+                "password_hash": generate_password_hash("Admin@1234"),
                 "status": "Active",
                 "created_at": datetime.utcnow(),
                 "updated_at": datetime.utcnow()
             }
             db.admin_users.insert_one(default_admin)
 
-        users = list(db.admin_users.find({}, {"_id": 0}))
+        users = list(db.admin_users.find({}, {"_id": 0, "password_hash": 0}))
         return jsonify({"success": True, "data": users, "count": len(users)}), 200
 
     except Exception as e:
@@ -509,34 +512,48 @@ def get_admin_users():
 
 @general_bp.route("/admin/users", methods=["POST"])
 def create_admin_user():
-    """Create a new admin user"""
+    """Create a new admin user with email and password"""
     try:
         db = get_db()
-        data = request.get_json()
+        data = request.get_json(silent=True) or {}
 
-        if not data or 'email' not in data:
+        email = str(data.get("email") or "").strip().lower()
+        password = str(data.get("password") or "")
+
+        if not email:
             return jsonify({"error": "Email is required"}), 400
 
-        email = data['email'].strip().lower()
-        if not email:
-            return jsonify({"error": "Email cannot be empty"}), 400
+        if not password or len(password) < 8:
+            return jsonify({"error": "Password must be at least 8 characters long"}), 400
 
         existing = db.admin_users.find_one({"email": email})
         if existing:
             return jsonify({"error": "Admin user with this email already exists"}), 409
 
+        name = str(data.get("name") or email.split("@")[0]).strip()
+
         new_user = {
             "email": email,
+            "name": name,
+            "password_hash": generate_password_hash(password),
             "status": "Active",
             "created_at": datetime.utcnow(),
             "updated_at": datetime.utcnow()
         }
         db.admin_users.insert_one(new_user)
 
+        safe_user = {
+            "email": new_user["email"],
+            "name": new_user["name"],
+            "status": new_user["status"],
+            "created_at": new_user["created_at"].isoformat(),
+            "updated_at": new_user["updated_at"].isoformat(),
+        }
+
         return jsonify({
             "success": True,
             "message": "Admin user created successfully",
-            "data": new_user
+            "data": safe_user
         }), 201
 
     except Exception as e:

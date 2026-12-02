@@ -19,8 +19,16 @@ async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 4000) {
 export default function SystemManagement() {
   const [showAddAdminModal, setShowAddAdminModal] = useState(false)
   const [newAdminEmail, setNewAdminEmail] = useState('')
+  const [newAdminPassword, setNewAdminPassword] = useState('')
   const [addingAdmin, setAddingAdmin] = useState(false)
   const [addAdminError, setAddAdminError] = useState('')
+
+  const resetAddAdminForm = () => {
+    setShowAddAdminModal(false)
+    setNewAdminEmail('')
+    setNewAdminPassword('')
+    setAddAdminError('')
+  }
 
   // Fetch /admin/summary once and share it across Service Status (MongoDB) and Database cards
   const {
@@ -113,14 +121,20 @@ export default function SystemManagement() {
   const adminUsers = adminUsersData?.data || []
 
   const handleAddAdmin = async () => {
-    if (!newAdminEmail.trim()) {
+    const trimmedEmail = newAdminEmail.trim()
+    if (!trimmedEmail) {
       setAddAdminError('Email is required')
       return
     }
 
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
-    if (!emailRegex.test(newAdminEmail.trim())) {
+    if (!emailRegex.test(trimmedEmail)) {
       setAddAdminError('Please enter a valid email address')
+      return
+    }
+
+    if (!newAdminPassword || newAdminPassword.length < 8) {
+      setAddAdminError('Password must be at least 8 characters long')
       return
     }
 
@@ -128,10 +142,9 @@ export default function SystemManagement() {
     setAddAdminError('')
 
     try {
-      const response = await APIService.createAdminUser(newAdminEmail.trim())
+      const response = await APIService.createAdminUser(trimmedEmail, newAdminPassword)
       if (response.success) {
-        setShowAddAdminModal(false)
-        setNewAdminEmail('')
+        resetAddAdminForm()
         await refreshUsers()
       } else {
         setAddAdminError(response.error || 'Failed to create admin user')
@@ -290,23 +303,38 @@ export default function SystemManagement() {
       {/* Add Admin User Modal */}
       <Modal
         isOpen={showAddAdminModal}
-        onClose={() => { setShowAddAdminModal(false); setNewAdminEmail(''); setAddAdminError(''); }}
+        onClose={resetAddAdminForm}
         title="Add Admin User"
       >
         <div className="space-y-4">
-          <p className="text-ink-muted text-sm">Enter the email address of the new admin user.</p>
-          <Input
-            type="email"
-            value={newAdminEmail}
-            onChange={(e) => { setNewAdminEmail(e.target.value); setAddAdminError(''); }}
-            placeholder="karongo27@gmail.com"
-            disabled={addingAdmin}
-          />
+          <p className="text-ink-muted text-sm">
+            Enter the email address and password for the new admin user.
+          </p>
+          <div className="space-y-1">
+            <label className="text-xs font-medium text-ink">Email address</label>
+            <Input
+              type="email"
+              value={newAdminEmail}
+              onChange={(e) => { setNewAdminEmail(e.target.value); setAddAdminError(''); }}
+              placeholder="karongo27@gmail.com"
+              disabled={addingAdmin}
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="text-xs font-medium text-ink">Password</label>
+            <Input
+              type="password"
+              value={newAdminPassword}
+              onChange={(e) => { setNewAdminPassword(e.target.value); setAddAdminError(''); }}
+              placeholder="At least 8 characters"
+              disabled={addingAdmin}
+            />
+          </div>
           {addAdminError && (
             <p className="text-sm text-ink-danger">{addAdminError}</p>
           )}
           <div className="flex justify-end gap-2 pt-2">
-            <Button variant="ghost" onClick={() => { setShowAddAdminModal(false); setNewAdminEmail(''); setAddAdminError(''); }} disabled={addingAdmin}>
+            <Button variant="ghost" onClick={resetAddAdminForm} disabled={addingAdmin}>
               Cancel
             </Button>
             <Button onClick={handleAddAdmin} disabled={addingAdmin}>

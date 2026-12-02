@@ -1,8 +1,9 @@
 import os
+import re
 import smtplib
 from email.message import EmailMessage
 from dotenv import load_dotenv
-from flask import Flask, Blueprint, request, current_app, jsonify
+from flask import Blueprint, request, current_app, jsonify
 from flask_jwt_extended import jwt_required, create_access_token, get_jwt_identity
 from itsdangerous import URLSafeTimedSerializer, SignatureExpired, BadSignature
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -69,45 +70,48 @@ def _send_reset_email(to_email, reset_url):
 @auth_bp.route("/", methods=["POST"])
 def login():
     body = request.get_json(silent=True) or {}
-    admin_name = body.get("admin_name", "").strip()
-    password = body.get("password", "").strip()
+    identifier = (body.get("email") or body.get("admin_name") or "").strip()
+    password = (body.get("password") or "").strip()
 
-    if not admin_name:
-        return jsonify({"error": "admin_name is required"}), 400
+    if not identifier:
+        return jsonify({"error": "Email or admin name is required"}), 400
 
     if not password:
-        return jsonify({"error": "password is required"}), 400
+        return jsonify({"error": "Password is required"}), 400
 
     from api.database.connection import get_db
     db = get_db()
 
-    admin_user = db.admin_users.find_one({"email": {"$regex": f"^{admin_name}$", "$options": "i"}})
-    display_name = "mangereti"
+    escaped = re.escape(identifier)
+    admin_user = db.admin_users.find_one({
+        "$or": [
+            {"email": {"$regex": f"^{escaped}$", "$options": "i"}},
+            {"name": {"$regex": f"^{escaped}$", "$options": "i"}},
+        ]
+    })
 
-    if admin_user:
-        if admin_user.get("status") == "Inactive":
-            return jsonify({"error": "Admin account is inactive"}), 403
+    if not admin_user:
+        return jsonify({"error": "Invalid email or password"}), 401
 
-        display_name = admin_user.get("name") or display_name
-        stored_hash = admin_user.get("password_hash")
+    if admin_user.get("status") == "Inactive":
+        return jsonify({"error": "Admin account is inactive"}), 403
 
-        if stored_hash:
-            if not check_password_hash(stored_hash, password):
-                return jsonify({"error": "invalid credentials"}), 401
-        else:
-            if password != "1234":
-                return jsonify({"error": "invalid credentials"}), 401
-    else:
-        if password != "1234":
-            return jsonify({"error": "invalid credentials"}), 401
+    stored_hash = admin_user.get("password_hash")
+    if not stored_hash or not check_password_hash(stored_hash, password):
+        return jsonify({"error": "Invalid email or password"}), 401
 
-    token = create_access_token(identity=admin_name)
+    canonical_email = admin_user.get("email", identifier.lower())
+    display_name = admin_user.get("name") or canonical_email.split("@")[0]
+
+    token = create_access_token(identity=canonical_email)
 
     return jsonify({
         "access_token": token,
-        "admin": admin_name,
+        "token": token,
+        "admin": canonical_email,
+        "email": canonical_email,
         "name": display_name,
-    })
+    }), 200
 
 
 @auth_bp.route("/forgot-password", methods=["POST"])
@@ -123,15 +127,8 @@ def forgot_password():
         from api.database.connection import get_db
         db = get_db()
 
-        admin_user = db.admin_users.find_one({"email": {"$regex": f"^{email}$", "$options": "i"}})
-
-        if not admin_user and db.admin_users.count_documents({}) == 0:
-            db.admin_users.insert_one({
-                "email": email,
-                "name": "Admin",
-                "status": "Active"
-            })
-            admin_user = db.admin_users.find_one({"email": email})
+        escaped = re.escape(email)
+        admin_user = db.admin_users.find_one({"email": {"$regex": f"^{escaped}$", "$options": "i"}})
 
         if not admin_user:
             print(f"[FORGOT PASSWORD] No admin record found in db.admin_users for: {email}")
@@ -183,9 +180,10 @@ def reset_password():
         from api.database.connection import get_db
         db = get_db()
 
+        escaped = re.escape(email)
         password_hash = generate_password_hash(new_password)
         result = db.admin_users.update_one(
-            {"email": {"$regex": f"^{email}$", "$options": "i"}},
+            {"email": {"$regex": f"^{escaped}$", "$options": "i"}},
             {"$set": {"password_hash": password_hash}}
         )
 
@@ -206,18 +204,18 @@ def reset_password():
 def get_current_user():
     """Get current authenticated user from JWT token"""
     try:
-        admin_name = get_jwt_identity()
+        identity = get_jwt_identity()
 
-        # Also check if this admin exists in admin_users collection
         from api.database.connection import get_db
         db = get_db()
 
-        admin_user = db.admin_users.find_one({"email": admin_name})
+        escaped = re.escape(identity)
+        admin_user = db.admin_users.find_one({"email": {"$regex": f"^{escaped}$", "$options": "i"}})
 
         return jsonify({
             "success": True,
             "data": {
-                "email": admin_name,
+                "email": identity,
                 "name": admin_user.get("name", "Admin") if admin_user else "Admin",
                 "status": admin_user.get("status", "Active") if admin_user else "Active"
             }
