@@ -1,17 +1,19 @@
-import { useMemo, useState, useEffect } from 'react'
-import { FileText, Download, Eye, AlertCircle } from 'lucide-react'
+import { useMemo, useState, useEffect, useCallback } from 'react'
+import { FileText, Download, Eye, AlertCircle, X } from 'lucide-react'
 import { Card, Button, Toast } from '../components/ui'
 import { SearchBar, Select, FilterBar } from '../components/Filters'
 import { Breadcrumbs, Pagination, usePagination } from '../components/DataDisplay'
 import APIService from '../services/api'
 import { useSharedAsyncData } from '../hooks/useAsyncData.jsx'
 
-
 export default function Reports() {
   const [q, setQ] = useState('')
   const [category, setCategory] = useState('')
   const [fy, setFy] = useState('')
   const [toast, setToast] = useState(null)
+  const [previewUrl, setPreviewUrl] = useState(null)
+  const [previewTitle, setPreviewTitle] = useState('')
+  const [previewReport, setPreviewReport] = useState(null)
 
   // Fetch reports from backend with persistent caching
   const { data: reportsData, isLoading: loading, error } = useSharedAsyncData(
@@ -39,57 +41,89 @@ export default function Reports() {
 
   const { page, setPage, totalPages, pageItems } = usePagination(filtered, 6)
 
+  const closePreview = useCallback(() => {
+    setPreviewUrl((currentUrl) => {
+      if (currentUrl) {
+        window.URL.revokeObjectURL(currentUrl)
+      }
+      return null
+    })
+    setPreviewTitle('')
+    setPreviewReport(null)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (previewUrl) {
+        window.URL.revokeObjectURL(previewUrl)
+      }
+    }
+  }, [previewUrl])
+
+  const fetchReportBlob = async (report) => {
+    switch (report.reportType) {
+      case 'governor': {
+        const governorName = report.reportParams?.governor_name
+        if (!governorName) throw new Error('Governor name not specified')
+        return await APIService.downloadGovernorPDFReport(governorName)
+      }
+      case 'constituency': {
+        const constituencySlug = report.reportParams?.constituency_slug
+        if (!constituencySlug) throw new Error('Constituency slug not specified')
+        return await APIService.downloadConstituencyPDFReport(constituencySlug)
+      }
+      case 'county': {
+        return await APIService.downloadCountyPDFReport()
+      }
+      case 'audit_findings': {
+        const response = await fetch(`${APIService.baseURL}/reports/audit/findings`)
+        if (!response.ok) {
+          const err = await response.json().catch(() => ({}))
+          throw new Error(err.error || err.details || 'Failed to generate audit report')
+        }
+        return await response.blob()
+      }
+      case 'financial_summary': {
+        const response = await fetch(`${APIService.baseURL}/reports/financial/summary`)
+        if (!response.ok) {
+          const err = await response.json().catch(() => ({}))
+          throw new Error(err.error || err.details || 'Failed to generate financial report')
+        }
+        return await response.blob()
+      }
+      default:
+        throw new Error(`Unknown report type: ${report.reportType}`)
+    }
+  }
+
+  const getReportFilename = (report) => {
+    switch (report.reportType) {
+      case 'governor': {
+        const governorName = report.reportParams?.governor_name || 'governor'
+        return `${governorName.replace(/\s+/g, '_')}_accountability_report.pdf`
+      }
+      case 'constituency': {
+        const constituencySlug = report.reportParams?.constituency_slug || 'constituency'
+        return `${constituencySlug}_accountability_report.pdf`
+      }
+      case 'county':
+        return 'nyeri_county_aggregated_accountability_report.pdf'
+      case 'audit_findings':
+        return 'nyeri_county_audit_findings_report.pdf'
+      case 'financial_summary':
+        return 'nyeri_county_financial_summary_report.pdf'
+      default:
+        return 'accountability_report.pdf'
+    }
+  }
+
   // Download report based on its type
   const handleDownload = async (report) => {
     try {
       setToast({ type: 'info', message: `Generating ${report.title}...` })
 
-      let blob
-      let filename
-
-      switch (report.reportType) {
-        case 'governor': {
-          const governorName = report.reportParams?.governor_name
-          if (!governorName) throw new Error('Governor name not specified')
-          blob = await APIService.downloadGovernorPDFReport(governorName)
-          filename = `${governorName.replace(/\s+/g, '_')}_accountability_report.pdf`
-          break
-        }
-        case 'constituency': {
-          const constituencySlug = report.reportParams?.constituency_slug
-          if (!constituencySlug) throw new Error('Constituency slug not specified')
-          blob = await APIService.downloadConstituencyPDFReport(constituencySlug)
-          filename = `${constituencySlug}_accountability_report.pdf`
-          break
-        }
-        case 'county': {
-          blob = await APIService.downloadCountyPDFReport()
-          filename = `nyeri_county_aggregated_accountability_report.pdf`
-          break
-        }
-        case 'audit_findings': {
-          const response = await fetch(`${APIService.baseURL}/reports/audit/findings`)
-          if (!response.ok) {
-            const err = await response.json().catch(() => ({}))
-            throw new Error(err.error || err.details || 'Failed to generate audit report')
-          }
-          blob = await response.blob()
-          filename = `nyeri_county_audit_findings_report.pdf`
-          break
-        }
-        case 'financial_summary': {
-          const response = await fetch(`${APIService.baseURL}/reports/financial/summary`)
-          if (!response.ok) {
-            const err = await response.json().catch(() => ({}))
-            throw new Error(err.error || err.details || 'Failed to generate financial report')
-          }
-          blob = await response.blob()
-          filename = `nyeri_county_financial_summary_report.pdf`
-          break
-        }
-        default:
-          throw new Error(`Unknown report type: ${report.reportType}`)
-      }
+      const blob = await fetchReportBlob(report)
+      const filename = getReportFilename(report)
 
       // Create download link
       const url = window.URL.createObjectURL(blob)
@@ -108,10 +142,28 @@ export default function Reports() {
     }
   }
 
-  // View report (navigate to a detail page or open in new tab)
-  const handleView = (report) => {
-    // For now, just show a toast. Could navigate to a detail page or open PDF in new tab
-    setToast({ type: 'info', message: `View functionality for ${report.title} coming soon` })
+  // Preview report inside the same browser tab/window
+  const handleView = async (report) => {
+    try {
+      setToast({ type: 'info', message: `Loading preview for ${report.title}...` })
+
+      const blob = await fetchReportBlob(report)
+      const pdfBlob = blob.type === 'application/pdf'
+        ? blob
+        : new Blob([blob], { type: 'application/pdf' })
+
+      const url = window.URL.createObjectURL(pdfBlob)
+      if (previewUrl) {
+        window.URL.revokeObjectURL(previewUrl)
+      }
+
+      setPreviewTitle(report.title)
+      setPreviewReport(report)
+      setPreviewUrl(url)
+    } catch (err) {
+      console.error('Error previewing report:', err)
+      setToast({ type: 'error', message: err.message || 'Failed to preview report' })
+    }
   }
 
   return (
@@ -176,6 +228,35 @@ export default function Reports() {
             </>
           )}
         </>
+      )}
+
+      {previewUrl && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-lg w-full max-w-5xl h-[85vh] flex flex-col overflow-hidden shadow-xl">
+            <div className="flex items-center justify-between gap-3 px-4 py-3 border-b">
+              <h2 className="font-medium text-base text-ink truncate">{previewTitle}</h2>
+              <div className="flex items-center gap-2 shrink-0">
+                {previewReport && (
+                  <Button size="sm" variant="secondary" onClick={() => handleDownload(previewReport)}>
+                    <Download size={14} /> Download
+                  </Button>
+                )}
+                <button
+                  type="button"
+                  onClick={closePreview}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-sm rounded border border-gray-300 text-ink hover:bg-gray-100"
+                >
+                  <X size={14} /> Close
+                </button>
+              </div>
+            </div>
+            <iframe
+              src={previewUrl}
+              title={previewTitle}
+              className="w-full flex-1 border-0"
+            />
+          </div>
+        </div>
       )}
 
       {toast && (
