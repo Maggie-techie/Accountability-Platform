@@ -1,7 +1,6 @@
 import os
 import re
-import smtplib
-from email.message import EmailMessage
+import requests
 from dotenv import load_dotenv
 from flask import Blueprint, request, current_app, jsonify
 from flask_jwt_extended import jwt_required, create_access_token, get_jwt_identity
@@ -25,25 +24,15 @@ def _get_serializer():
 
 
 def _send_reset_email(to_email, reset_url):
-    smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
-    smtp_port = int(os.getenv("SMTP_PORT", "587"))
-    smtp_user = os.getenv("SMTP_USER", "").strip()
-    smtp_pass = os.getenv("SMTP_PASS", "").replace(" ", "").strip()
-    smtp_from = os.getenv("SMTP_FROM", "").strip() or smtp_user or "noreply@nyeri-accountability.org"
-
-    is_placeholder = (
-        not smtp_user
-        or not smtp_pass
-        or "your-gmail@gmail.com" in smtp_user
-        or "your-16-char" in smtp_pass
-        or "REPLACE_WITH" in smtp_pass
+    resend_api_key = os.getenv("RESEND_API_KEY", "").strip()
+    mail_from = (
+        os.getenv("MAIL_FROM", "").strip()
+        or os.getenv("SMTP_FROM", "").strip()
+        or "onboarding@resend.dev"
     )
 
-    msg = EmailMessage()
-    msg["Subject"] = "Nyeri Accountability Platform — Admin Password Reset"
-    msg["From"] = smtp_from
-    msg["To"] = to_email
-    msg.set_content(
+    subject = "Nyeri Accountability Platform — Admin Password Reset"
+    text_body = (
         f"Hello,\n\n"
         f"A password reset was requested for your Nyeri Accountability Platform admin account.\n\n"
         f"Click the link below to set a new password (this link expires in 30 minutes):\n"
@@ -51,67 +40,84 @@ def _send_reset_email(to_email, reset_url):
         f"If you did not request a password reset, you can safely ignore this email."
     )
 
-    if not is_placeholder:
-        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
-            server.ehlo()
-            server.starttls()
-            server.ehlo()
-            server.login(smtp_user, smtp_pass)
-            server.send_message(msg)
-        print(f"[SMTP SENT] Password reset email delivered to {to_email}")
-    else:
+    if not resend_api_key:
         print(
-            f"\n[DEV PASSWORD RESET LINK — Set real SMTP_USER and SMTP_PASS in .env to email]\n"
+            f"\n[DEV PASSWORD RESET LINK — Set RESEND_API_KEY in env to send real emails]\n"
             f"To: {to_email}\n"
             f"Reset URL: {reset_url}\n"
         )
+        return
+
+    response = requests.post(
+        "https://api.resend.com/emails",
+        headers={
+            "Authorization": f"Bearer {resend_api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "from": mail_from,
+            "to": [to_email],
+            "subject": subject,
+            "text": text_body,
+        },
+        timeout=15,
+    )
+    response.raise_for_status()
+    print(f"[RESEND SENT] Password reset email delivered to {to_email}")
 
 
 @auth_bp.route("/", methods=["POST"])
 def login():
-    body = request.get_json(silent=True) or {}
-    identifier = (body.get("email") or body.get("admin_name") or "").strip()
-    password = (body.get("password") or "").strip()
+    try:
+        body = request.get_json(silent=True) or {}
+        identifier = (body.get("email") or body.get("admin_name") or "").strip()
+        password = (body.get("password") or "").strip()
 
-    if not identifier:
-        return jsonify({"error": "Email or admin name is required"}), 400
+        if not identifier:
+            return jsonify({"error": "Email or admin name is required"}), 400
 
-    if not password:
-        return jsonify({"error": "Password is required"}), 400
+        if not password:
+            return jsonify({"error": "Password is required"}), 400
 
-    from api.database.connection import get_db
-    db = get_db()
+        from api.database.connection import get_db
+        db = get_db()
 
-    escaped = re.escape(identifier)
-    admin_user = db.admin_users.find_one({
-        "$or": [
-            {"email": {"$regex": f"^{escaped}$", "$options": "i"}},
-            {"name": {"$regex": f"^{escaped}$", "$options": "i"}},
-        ]
-    })
+        lower_id = identifier.lower()
+        escaped = re.escape(identifier)
+        admin_user = db.admin_users.find_one({
+            "$or": [
+                {"email": lower_id},
+                {"email": {"$regex": f"^{escaped}$", "$options": "i"}},
+                {"name": {"$regex": f"^{escaped}$", "$options": "i"}},
+            ]
+        })
 
-    if not admin_user:
-        return jsonify({"error": "Invalid email or password"}), 401
+        if not admin_user:
+            return jsonify({"error": "Invalid email or password"}), 401
 
-    if admin_user.get("status") == "Inactive":
-        return jsonify({"error": "Admin account is inactive"}), 403
+        if admin_user.get("status") == "Inactive":
+            return jsonify({"error": "Admin account is inactive"}), 403
 
-    stored_hash = admin_user.get("password_hash")
-    if not stored_hash or not check_password_hash(stored_hash, password):
-        return jsonify({"error": "Invalid email or password"}), 401
+        stored_hash = admin_user.get("password_hash")
+        if not stored_hash or not check_password_hash(stored_hash, password):
+            return jsonify({"error": "Invalid email or password"}), 401
 
-    canonical_email = admin_user.get("email", identifier.lower())
-    display_name = admin_user.get("name") or canonical_email.split("@")[0]
+        canonical_email = admin_user.get("email", lower_id)
+        display_name = admin_user.get("name") or canonical_email.split("@")[0]
 
-    token = create_access_token(identity=canonical_email)
+        token = create_access_token(identity=canonical_email)
 
-    return jsonify({
-        "access_token": token,
-        "token": token,
-        "admin": canonical_email,
-        "email": canonical_email,
-        "name": display_name,
-    }), 200
+        return jsonify({
+            "access_token": token,
+            "token": token,
+            "admin": canonical_email,
+            "email": canonical_email,
+            "name": display_name,
+        }), 200
+
+    except Exception as e:
+        print(f"[LOGIN ERROR] {e}")
+        return jsonify({"error": "Login failed due to a server error"}), 500
 
 
 @auth_bp.route("/forgot-password", methods=["POST"])
@@ -146,11 +152,6 @@ def forgot_password():
             "message": "If an admin account exists for that email, a password reset link has been sent."
         }), 200
 
-    except smtplib.SMTPAuthenticationError as e:
-        print(f"[SMTP AUTH ERROR] Check SMTP_USER and 16-char Google App Password: {e}")
-        return jsonify({
-            "error": "Email server authentication failed. Verify SMTP_USER and Google App Password in .env."
-        }), 500
     except Exception as e:
         print(f"[FORGOT PASSWORD ERROR] {e}")
         return jsonify({"error": "Failed to send password reset email", "details": str(e)}), 500
