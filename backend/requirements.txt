@@ -1,13 +1,14 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+torch-geometric
 pymongo
 pandas
 openpyxl
 flask
 flask-cors
-flask_jwt_extended
+flask-jwt-extended
 flask-limiter
-dotenv
-torch
-torch-geometric
+python-dotenv
 scikit-learn
 numpy
 requests

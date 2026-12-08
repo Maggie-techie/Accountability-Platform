@@ -2,22 +2,16 @@ from datetime import datetime, timezone
 from flask import Blueprint, request, jsonify
 from werkzeug.security import generate_password_hash
 from api.database.connection import get_db
+import gc
 import logging
 import os
 import sys
 import threading
 
 # Add the ml_models directory to the path
-sys.path.append(os.path.join(os.path.dirname(__file__), '..', 'ml_models'))
-
-# Import the GNN anomaly detector. Catch Exception (not just ImportError):
-# torch / torch_geometric can also fail with OSError or version errors.
-try:
-    from ml_models.gnn_anomaly_detector import get_gnn_detector
-    GNN_AVAILABLE = True
-except Exception as e:
-    GNN_AVAILABLE = False
-    logging.warning(f"GNN anomaly detector not available: {e}")
+_ML_MODELS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "ml_models"))
+if _ML_MODELS_DIR not in sys.path:
+    sys.path.append(_ML_MODELS_DIR)
 
 general_bp = Blueprint("general", __name__)
 
@@ -30,6 +24,16 @@ ALLOWED_REVIEW_CATEGORIES = {
     "Bug / Technical",
     "Feature Suggestion",
 }
+
+
+def _load_gnn_detector():
+    """Lazy-load and return the GNN detector only when an anomaly/training route runs."""
+    try:
+        from ml_models.gnn_anomaly_detector import get_gnn_detector
+        return get_gnn_detector(), None
+    except Exception as e:
+        logging.warning(f"GNN anomaly detector not available: {e}")
+        return None, str(e)
 
 
 # ---------------------------------------------------------------------------
@@ -352,6 +356,7 @@ def compare_leaders():
 @general_bp.route("/admin/summary", methods=["GET"])
 def admin_summary():
     """Get admin dashboard summary statistics"""
+    detector = None
     try:
         db = get_db()
 
@@ -377,13 +382,15 @@ def admin_summary():
         validation_status = "Attention needed" if flagged_findings > 0 else "No issues flagged"
 
         model_status, last_trained = "Not available", None
-        if GNN_AVAILABLE:
+        detector, err = _load_gnn_detector()
+        if detector is not None:
             try:
-                detector = get_gnn_detector()
                 model_status = "Trained" if detector.is_trained else "Not trained"
                 last_trained = detector.trained_at[:10] if detector.trained_at else None
             except Exception as e:
                 logging.warning(f"Could not read GNN status for summary: {e}")
+        elif err:
+            logging.warning(f"GNN detector unavailable in admin_summary: {err}")
 
         return jsonify({
             "success": True,
@@ -405,6 +412,9 @@ def admin_summary():
 
     except Exception as e:
         return jsonify({"error": "Failed to fetch admin summary", "details": str(e)}), 500
+    finally:
+        del detector
+        gc.collect()
 
 
 @general_bp.route("/anomalies", methods=["GET"])
@@ -831,15 +841,16 @@ def dataset_import():
 @general_bp.route("/anomalies/gnn/train", methods=["POST"])
 def train_gnn_anomaly_model():
     """Train the GNN-based anomaly detection model"""
-    if not GNN_AVAILABLE:
-        return jsonify({"error": "GNN anomaly detection is not available. Required dependencies are missing."}), 503
-
     if not _train_lock.acquire(blocking=False):
         return jsonify({"error": "Training is already in progress"}), 409
 
+    detector = None
     try:
+        detector, err = _load_gnn_detector()
+        if detector is None:
+            return jsonify({"error": f"GNN anomaly detection is not available: {err or 'Required dependencies are missing.'}"}), 503
+
         db = get_db()
-        detector = get_gnn_detector()
         result = detector.train(db)
 
         if result["status"] == "success":
@@ -855,18 +866,21 @@ def train_gnn_anomaly_model():
         logging.exception("Error in GNN model training")
         return jsonify({"error": "Internal server error", "details": str(e)}), 500
     finally:
+        del detector
+        gc.collect()
         _train_lock.release()
 
 
 @general_bp.route("/anomalies/gnn/detect", methods=["GET"])
 def detect_gnn_anomalies():
     """Detect anomalies using the trained GNN model and save to database"""
-    if not GNN_AVAILABLE:
-        return jsonify({"error": "GNN anomaly detection is not available. Required dependencies are missing."}), 503
-
+    detector = None
     try:
+        detector, err = _load_gnn_detector()
+        if detector is None:
+            return jsonify({"error": f"GNN anomaly detection is not available: {err or 'Required dependencies are missing.'}"}), 503
+
         db = get_db()
-        detector = get_gnn_detector()
         result = detector.detect_anomalies(db)
 
         if result["status"] != "success":
@@ -897,6 +911,9 @@ def detect_gnn_anomalies():
     except Exception as e:
         logging.exception("Error in GNN anomaly detection")
         return jsonify({"error": "Internal server error", "details": str(e)}), 500
+    finally:
+        del detector
+        gc.collect()
 
 
 @general_bp.route("/anomalies/gnn/status", methods=["GET"])
@@ -905,11 +922,14 @@ def gnn_model_status():
     Status of the GNN model. Returns 200 with model_available=False when the
     dependencies are missing, so the UI can show that state instead of an error.
     """
-    if not GNN_AVAILABLE:
-        return jsonify({"success": True, "data": {"model_available": False, "is_trained": False}}), 200
-
+    detector = None
     try:
-        detector = get_gnn_detector()
+        detector, err = _load_gnn_detector()
+        if detector is None:
+            if err:
+                logging.warning(f"GNN detector unavailable in status check: {err}")
+            return jsonify({"success": True, "data": {"model_available": False, "is_trained": False}}), 200
+
         trained = detector.is_trained
 
         return jsonify({
@@ -935,6 +955,9 @@ def gnn_model_status():
     except Exception as e:
         logging.exception("Error getting GNN model status")
         return jsonify({"error": "Internal server error", "details": str(e)}), 500
+    finally:
+        del detector
+        gc.collect()
 
 
 # ---------------------------------------------------------------------------
