@@ -68,6 +68,7 @@ def create_app() -> Flask:
                 resp.headers["Access-Control-Allow-Credentials"] = "true"
                 resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
                 resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+                resp.headers["Access-Control-Max-Age"] = "86400"
                 resp.headers["Vary"] = "Origin"
             return resp
 

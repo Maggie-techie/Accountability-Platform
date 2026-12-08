@@ -27,13 +27,26 @@ ALLOWED_REVIEW_CATEGORIES = {
 
 
 def _load_gnn_detector():
-    """Lazy-load and return the GNN detector only when an anomaly/training route runs."""
+    """
+    Lazy-load the GNN detector ONLY when training or running detection.
+    Do NOT call this inside admin_summary or status checks.
+    """
     try:
         from ml_models.gnn_anomaly_detector import get_gnn_detector
         return get_gnn_detector(), None
     except Exception as e:
         logging.warning(f"GNN anomaly detector not available: {e}")
         return None, str(e)
+
+
+def _read_gnn_status_lightweight():
+    """Read GNN status from JSON metadata without importing PyTorch."""
+    try:
+        from ml_models.gnn_anomaly_detector import get_gnn_status_metadata
+        return get_gnn_status_metadata()
+    except Exception as e:
+        logging.warning(f"Could not read GNN status metadata: {e}")
+        return {"model_available": False, "is_trained": False, "trained_at": None}
 
 
 # ---------------------------------------------------------------------------
@@ -191,11 +204,6 @@ def create_public_review():
 def get_unified_findings():
     """
     Get all audit findings for both Governor and MP leaders in a unified format.
-    Query parameters:
-- leader_type: governor / constituency
-- constituency_slug: filter constituency findings (implies leader_type=constituency)
-- finding_type: misappropriation / correct_appropriation
-- page (default 1), limit (default 10, max 100)
     """
     try:
         db = get_db()
@@ -285,11 +293,7 @@ def get_unified_findings():
 # ---------------------------------------------------------------------------
 @general_bp.route("/compare", methods=["GET"])
 def compare_leaders():
-    """
-    Compare two leaders (governor or constituency MPs).
-    Query parameters: leader1_type, leader1_id, leader2_type, leader2_id, metrics
-    (governor id = governor name, constituency id = slug).
-    """
+    """Compare two leaders (governor or constituency MPs)."""
     try:
         db = get_db()
 
@@ -351,12 +355,11 @@ def compare_leaders():
 
 
 # ---------------------------------------------------------------------------
-# Admin Dashboard Endpoints
+# Admin Dashboard Endpoints (Fast & Lightweight — Never Loads PyTorch)
 # ---------------------------------------------------------------------------
 @general_bp.route("/admin/summary", methods=["GET"])
 def admin_summary():
-    """Get admin dashboard summary statistics"""
-    detector = None
+    """Get admin dashboard summary statistics quickly without loading PyTorch."""
     try:
         db = get_db()
 
@@ -364,7 +367,10 @@ def admin_summary():
         total_governors = db.county_leaders.count_documents({})
         total_mps = db.mps.count_documents({})
         total_allocations = db.allocations.count_documents({})
-        total_audit_findings = db.audit_findings.count_documents({}) + db.county_audit_findings.count_documents({})
+        total_audit_findings = (
+            db.audit_findings.count_documents({})
+            + db.county_audit_findings.count_documents({})
+        )
 
         recent_allocations = list(db.allocations.find().sort([("_id", -1)]).limit(5))
         for alloc in recent_allocations:
@@ -381,16 +387,14 @@ def admin_summary():
         flagged_findings = db.audit_findings.count_documents({"finding_type": "misappropriation"})
         validation_status = "Attention needed" if flagged_findings > 0 else "No issues flagged"
 
-        model_status, last_trained = "Not available", None
-        detector, err = _load_gnn_detector()
-        if detector is not None:
-            try:
-                model_status = "Trained" if detector.is_trained else "Not trained"
-                last_trained = detector.trained_at[:10] if detector.trained_at else None
-            except Exception as e:
-                logging.warning(f"Could not read GNN status for summary: {e}")
-        elif err:
-            logging.warning(f"GNN detector unavailable in admin_summary: {err}")
+        gnn_meta = _read_gnn_status_lightweight()
+        if not gnn_meta.get("model_available"):
+            model_status = "Not available"
+            last_trained = None
+        else:
+            model_status = "Trained" if gnn_meta.get("is_trained") else "Not trained"
+            trained_at = gnn_meta.get("trained_at")
+            last_trained = trained_at[:10] if isinstance(trained_at, str) and len(trained_at) >= 10 else None
 
         return jsonify({
             "success": True,
@@ -411,19 +415,14 @@ def admin_summary():
         }), 200
 
     except Exception as e:
+        logging.exception("Error fetching admin summary")
         return jsonify({"error": "Failed to fetch admin summary", "details": str(e)}), 500
-    finally:
-        del detector
-        gc.collect()
 
 
 @general_bp.route("/anomalies", methods=["GET"])
 def get_anomalies():
     """
     Get detected anomalies from audit data.
-    Constituency: only 'misappropriation' findings count as anomalies (positive
-    'correct_appropriation' findings are not anomalies) and are rated High.
-    Governor: every finding, with its free-text severity mapped to High/Medium/Low.
     """
     try:
         db = get_db()
@@ -474,10 +473,8 @@ def get_anomalies():
 
 @general_bp.route("/admin/import-history", methods=["GET"])
 def admin_import_history():
-    """Get history of data imports (mock data until an imports collection exists)"""
+    """Get history of data imports."""
     try:
-        get_db()
-
         import_history = [
             {"id": "1", "timestamp": "2024-01-15T10:30:00Z", "data_type": "constituencies", "records_imported": 290, "status": "completed", "imported_by": "system"},
             {"id": "2", "timestamp": "2024-01-15T11:15:00Z", "data_type": "allocations", "records_imported": 1450, "status": "completed", "imported_by": "system"},
@@ -496,23 +493,29 @@ def admin_import_history():
 # ---------------------------------------------------------------------------
 @general_bp.route("/admin/users", methods=["GET"])
 def get_admin_users():
-    """Get list of admin users"""
+    """Get list of admin users without redundant collection scans."""
     try:
         db = get_db()
+        users = list(db.admin_users.find({}, {"_id": 0, "password_hash": 0}))
 
-        if 'admin_users' not in db.list_collection_names():
-            db.create_collection('admin_users')
+        if not users:
             default_admin = {
                 "email": "karongo27@gmail.com",
                 "name": "karongo27",
                 "password_hash": generate_password_hash("Admin@1234"),
                 "status": "Active",
-                "created_at": datetime.utcnow(),
-                "updated_at": datetime.utcnow()
+                "created_at": datetime.now(timezone.utc),
+                "updated_at": datetime.now(timezone.utc),
             }
             db.admin_users.insert_one(default_admin)
+            users = [{
+                "email": default_admin["email"],
+                "name": default_admin["name"],
+                "status": default_admin["status"],
+                "created_at": default_admin["created_at"].isoformat(),
+                "updated_at": default_admin["updated_at"].isoformat(),
+            }]
 
-        users = list(db.admin_users.find({}, {"_id": 0, "password_hash": 0}))
         return jsonify({"success": True, "data": users, "count": len(users)}), 200
 
     except Exception as e:
@@ -522,7 +525,7 @@ def get_admin_users():
 
 @general_bp.route("/admin/users", methods=["POST"])
 def create_admin_user():
-    """Create a new admin user with email and password"""
+    """Create a new admin user with email and password."""
     try:
         db = get_db()
         data = request.get_json(silent=True) or {}
@@ -547,8 +550,8 @@ def create_admin_user():
             "name": name,
             "password_hash": generate_password_hash(password),
             "status": "Active",
-            "created_at": datetime.utcnow(),
-            "updated_at": datetime.utcnow()
+            "created_at": datetime.now(timezone.utc),
+            "updated_at": datetime.now(timezone.utc),
         }
         db.admin_users.insert_one(new_user)
 
@@ -563,7 +566,7 @@ def create_admin_user():
         return jsonify({
             "success": True,
             "message": "Admin user created successfully",
-            "data": safe_user
+            "data": safe_user,
         }), 201
 
     except Exception as e:
@@ -573,7 +576,7 @@ def create_admin_user():
 
 @general_bp.route("/admin/users/<email>", methods=["DELETE"])
 def delete_admin_user(email):
-    """Delete an admin user"""
+    """Delete an admin user."""
     try:
         db = get_db()
 
@@ -587,7 +590,7 @@ def delete_admin_user(email):
 
         return jsonify({
             "success": True,
-            "message": "Admin user deleted successfully"
+            "message": "Admin user deleted successfully",
         }), 200
 
     except Exception as e:
@@ -599,7 +602,7 @@ def delete_admin_user(email):
 # Dataset Upload Endpoints
 # ---------------------------------------------------------------------------
 def parse_csv_content(content):
-    """Parse CSV content into list of dicts"""
+    """Parse CSV content into list of dicts."""
     import csv
     import io
     reader = csv.DictReader(io.StringIO(content))
@@ -608,7 +611,7 @@ def parse_csv_content(content):
 
 @general_bp.route("/dataset/upload", methods=["POST"])
 def dataset_upload():
-    """Upload a dataset file"""
+    """Upload a dataset file."""
     try:
         if 'file' not in request.files:
             return jsonify({"error": "No file provided"}), 400
@@ -627,8 +630,8 @@ def dataset_upload():
                 "filename": file.filename,
                 "preview": preview_data[:10],
                 "total_rows": len(preview_data),
-                "columns": list(preview_data[0].keys()) if preview_data else []
-            }
+                "columns": list(preview_data[0].keys()) if preview_data else [],
+            },
         }), 200
 
     except Exception as e:
@@ -638,7 +641,7 @@ def dataset_upload():
 
 @general_bp.route("/dataset/preview", methods=["POST"])
 def dataset_preview():
-    """Preview dataset file"""
+    """Preview dataset file."""
     try:
         if 'file' not in request.files:
             return jsonify({"error": "No file provided"}), 400
@@ -655,8 +658,8 @@ def dataset_preview():
             "data": {
                 "preview": preview_data[:20],
                 "total_rows": len(preview_data),
-                "columns": list(preview_data[0].keys()) if preview_data else []
-            }
+                "columns": list(preview_data[0].keys()) if preview_data else [],
+            },
         }), 200
 
     except Exception as e:
@@ -666,15 +669,13 @@ def dataset_preview():
 
 @general_bp.route("/dataset/validate", methods=["POST"])
 def dataset_validate():
-    """Validate dataset file against schema"""
+    """Validate dataset file against schema."""
     try:
         if 'file' not in request.files:
             return jsonify({"error": "No file provided"}), 400
 
         file = request.files['file']
         dataset_type = request.form.get('dataset_type')
-        county = request.form.get('county')
-        financial_year = request.form.get('financial_year')
 
         if not dataset_type:
             return jsonify({"error": "Dataset type is required"}), 400
@@ -686,7 +687,7 @@ def dataset_validate():
             'constituencies': ['name', 'slug', 'county'],
             'allocations': ['constituency_slug', 'financial_year', 'amount_kshm'],
             'audit_findings': ['constituency_slug', 'financial_year', 'finding_type', 'note'],
-            'departmental_spending': ['department', 'financial_year', 'approved_budget_kshm', 'absorption_rate']
+            'departmental_spending': ['department', 'financial_year', 'approved_budget_kshm', 'absorption_rate'],
         }
 
         errors = []
@@ -701,7 +702,7 @@ def dataset_validate():
                         errors.append({
                             "type": "Missing column",
                             "record": req,
-                            "detail": f"Required column '{req}' not found in CSV"
+                            "detail": f"Required column '{req}' not found in CSV",
                         })
 
         for i, row in enumerate(rows):
@@ -711,7 +712,7 @@ def dataset_validate():
                         warnings.append({
                             "type": "Empty required field",
                             "record": f"Row {i+1}",
-                            "detail": f"'{req}' is empty"
+                            "detail": f"'{req}' is empty",
                         })
 
         return jsonify({
@@ -719,8 +720,8 @@ def dataset_validate():
             "data": {
                 "passed": len(rows) - len(errors),
                 "warnings": warnings,
-                "errors": errors
-            }
+                "errors": errors,
+            },
         }), 200
 
     except Exception as e:
@@ -730,7 +731,7 @@ def dataset_validate():
 
 @general_bp.route("/dataset/import", methods=["POST"])
 def dataset_import():
-    """Import dataset into database"""
+    """Import dataset into database."""
     try:
         if 'file' not in request.files:
             return jsonify({"error": "No file provided"}), 400
@@ -762,8 +763,8 @@ def dataset_import():
                         "name": row.get('name'),
                         "slug": row.get('slug'),
                         "county": row.get('county', county),
-                        "created_at": datetime.utcnow(),
-                        "updated_at": datetime.utcnow()
+                        "created_at": datetime.now(timezone.utc),
+                        "updated_at": datetime.now(timezone.utc),
                     }
                     db.constituencies.insert_one(doc)
                     imported_count += 1
@@ -777,8 +778,8 @@ def dataset_import():
                         "constituency_slug": row.get('constituency_slug'),
                         "financial_year": row.get('financial_year', financial_year),
                         "amount_kshm": float(row.get('amount_kshm', 0)),
-                        "created_at": datetime.utcnow(),
-                        "updated_at": datetime.utcnow()
+                        "created_at": datetime.now(timezone.utc),
+                        "updated_at": datetime.now(timezone.utc),
                     }
                     db.allocations.insert_one(doc)
                     imported_count += 1
@@ -796,8 +797,8 @@ def dataset_import():
                         "amount_at_risk": row.get('amount_at_risk', ''),
                         "fy_reviewed": row.get('financial_year', financial_year),
                         "county": county,
-                        "created_at": datetime.utcnow(),
-                        "updated_at": datetime.utcnow()
+                        "created_at": datetime.now(timezone.utc),
+                        "updated_at": datetime.now(timezone.utc),
                     }
                     db.audit_findings.insert_one(doc)
                     imported_count += 1
@@ -813,8 +814,8 @@ def dataset_import():
                         "approved_budget_kshm": float(row.get('approved_budget_kshm', 0)),
                         "absorption_rate": float(row.get('absorption_rate', 0)),
                         "status": "On Track" if float(row.get('absorption_rate', 0)) >= 80 else "Behind",
-                        "created_at": datetime.utcnow(),
-                        "updated_at": datetime.utcnow()
+                        "created_at": datetime.now(timezone.utc),
+                        "updated_at": datetime.now(timezone.utc),
                     }
                     db.department_absorption.insert_one(doc)
                     imported_count += 1
@@ -826,8 +827,8 @@ def dataset_import():
             "message": f"Import completed. {imported_count} records imported.",
             "data": {
                 "records_imported": imported_count,
-                "errors": errors
-            }
+                "errors": errors,
+            },
         }), 200
 
     except Exception as e:
@@ -840,7 +841,7 @@ def dataset_import():
 # ---------------------------------------------------------------------------
 @general_bp.route("/anomalies/gnn/train", methods=["POST"])
 def train_gnn_anomaly_model():
-    """Train the GNN-based anomaly detection model"""
+    """Train the GNN-based anomaly detection model (lazy-loads PyTorch only here)."""
     if not _train_lock.acquire(blocking=False):
         return jsonify({"error": "Training is already in progress"}), 409
 
@@ -873,7 +874,7 @@ def train_gnn_anomaly_model():
 
 @general_bp.route("/anomalies/gnn/detect", methods=["GET"])
 def detect_gnn_anomalies():
-    """Detect anomalies using the trained GNN model and save to database"""
+    """Detect anomalies using the trained GNN model and save to database."""
     detector = None
     try:
         detector, err = _load_gnn_detector()
@@ -893,7 +894,7 @@ def detect_gnn_anomalies():
                 "model_version": f"GVAE-{detector.embedding_dim}d-{detector.epochs}ep",
                 "total_nodes_analyzed": result.get("total_nodes_analyzed"),
                 "anomaly_rate": result.get("anomaly_rate"),
-                **anomaly
+                **anomaly,
             }
             anomalies_to_save.append(doc)
 
@@ -919,52 +920,26 @@ def detect_gnn_anomalies():
 @general_bp.route("/anomalies/gnn/status", methods=["GET"])
 def gnn_model_status():
     """
-    Status of the GNN model. Returns 200 with model_available=False when the
-    dependencies are missing, so the UI can show that state instead of an error.
+    Lightweight status of the GNN model. Reads saved JSON metadata so checking
+    status never loads PyTorch into memory.
     """
-    detector = None
     try:
-        detector, err = _load_gnn_detector()
-        if detector is None:
-            if err:
-                logging.warning(f"GNN detector unavailable in status check: {err}")
-            return jsonify({"success": True, "data": {"model_available": False, "is_trained": False}}), 200
-
-        trained = detector.is_trained
-
+        status_data = _read_gnn_status_lightweight()
         return jsonify({
             "success": True,
-            "data": {
-                "model_available": True,
-                "is_trained": trained,
-                "trained_at": detector.trained_at,
-                "num_nodes": detector.num_nodes,
-                "num_edges": detector.num_edges,
-                "val_auc": detector.val_auc,
-                "epochs": detector.epochs,
-                "final_loss": detector.train_losses[-1] if detector.train_losses else None,
-                "model_parameters": {
-                    "input_dim": detector.input_dim,
-                    "hidden_dim": detector.hidden_dim,
-                    "embedding_dim": detector.embedding_dim,
-                } if trained else None,
-                "history": list(reversed(detector.training_history)),
-            },
+            "data": status_data,
         }), 200
 
     except Exception as e:
         logging.exception("Error getting GNN model status")
         return jsonify({"error": "Internal server error", "details": str(e)}), 500
-    finally:
-        del detector
-        gc.collect()
 
 
 # ---------------------------------------------------------------------------
 # Comparison helpers
 # ---------------------------------------------------------------------------
 def get_governor_data(db, governor_name):
-    """Get governor data for comparison"""
+    """Get governor data for comparison."""
     profile = db.county_leaders.find_one({"governor": governor_name}, {"_id": 0})
     if not profile:
         return None
@@ -991,7 +966,7 @@ def get_governor_data(db, governor_name):
 
 
 def get_constituency_data(db, constituency_slug):
-    """Get constituency data for comparison"""
+    """Get constituency data for comparison."""
     constituency = db.constituencies.find_one({"slug": constituency_slug}, {"_id": 0})
     if not constituency:
         return None
@@ -1018,7 +993,7 @@ def get_constituency_data(db, constituency_slug):
 
 
 def calculate_leader_metrics(db, leader_data, leader_type, metrics):
-    """Calculate 0-100 metrics for a leader based on their data"""
+    """Calculate 0-100 metrics for a leader based on their data."""
     metrics_dict = {}
 
     if "audit" in metrics:

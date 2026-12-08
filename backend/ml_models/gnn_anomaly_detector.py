@@ -4,29 +4,25 @@ GNN-Based Anomaly Detection Model for Public Funds Accountability
 Graph Variational Autoencoder (GVAE) that embeds constituency-year and
 governor-year nodes, then flags nodes whose embeddings / connectivity look
 unusual compared with their peers.
+
+All heavy ML dependencies (PyTorch, PyTorch Geometric, scikit-learn, NumPy)
+are lazy-loaded inside training/detection methods so normal web requests and
+admin dashboard loads do not consume ML memory or trigger container restarts.
 """
 
+import json
 import logging
 import os
 import re
 from datetime import datetime
 from typing import Any, Dict, List, Tuple
 
-import numpy as np
-import torch
-import torch.nn as torch_nn
-import torch.nn.functional as F
-from sklearn.ensemble import IsolationForest
-from sklearn.metrics import pairwise_distances
-from sklearn.preprocessing import StandardScaler
-from torch_geometric.data import Data
-from torch_geometric.nn import GCNConv, InnerProductDecoder, VGAE
-from torch_geometric.transforms import RandomLinkSplit
-
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "saved", "gnn_anomaly_model.pt")
+_SAVED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "saved")
+MODEL_PATH = os.path.join(_SAVED_DIR, "gnn_anomaly_model.pt")
+STATUS_PATH = os.path.join(_SAVED_DIR, "gnn_model_status.json")
 
 # Fallbacks used only if the database has nothing to derive these from
 DEFAULT_CONSTITUENCIES = [
@@ -46,6 +42,92 @@ FY_RE = re.compile(r"(20\d{2})\s*[/_\-]\s*(\d{2})")
 # Fields that may carry a financial year, depending on the collection
 FY_KEYS = ("fy_key", "fy_display", "financial_year", "fy_reviewed", "fy", "year")
 AMOUNT_RE = re.compile(r"([\d,]*\.?\d+)\s*([kKmMbB])?")
+
+
+# ---------------------------------------------------------------------------
+# Lazy ML Dependency Loader & Lightweight Status Metadata
+# ---------------------------------------------------------------------------
+def _import_ml_deps() -> Dict[str, Any]:
+    """Import heavy ML packages only when training or inference actually runs."""
+    import numpy as np
+    import torch
+    import torch.nn as torch_nn
+    import torch.nn.functional as F
+    from sklearn.ensemble import IsolationForest
+    from sklearn.metrics import pairwise_distances
+    from sklearn.preprocessing import StandardScaler
+    from torch_geometric.data import Data
+    from torch_geometric.nn import GCNConv, InnerProductDecoder, VGAE
+    from torch_geometric.transforms import RandomLinkSplit
+
+    return {
+        "np": np,
+        "torch": torch,
+        "torch_nn": torch_nn,
+        "F": F,
+        "IsolationForest": IsolationForest,
+        "pairwise_distances": pairwise_distances,
+        "StandardScaler": StandardScaler,
+        "Data": Data,
+        "GCNConv": GCNConv,
+        "InnerProductDecoder": InnerProductDecoder,
+        "VGAE": VGAE,
+        "RandomLinkSplit": RandomLinkSplit,
+    }
+
+
+def check_ml_dependencies_available() -> bool:
+    """Lightweight check without importing PyTorch into memory."""
+    import importlib.util
+
+    return (
+        importlib.util.find_spec("torch") is not None
+        and importlib.util.find_spec("torch_geometric") is not None
+        and importlib.util.find_spec("sklearn") is not None
+    )
+
+
+def get_gnn_status_metadata() -> Dict[str, Any]:
+    """
+    Read lightweight training metadata from JSON without importing PyTorch or
+    loading the .pt checkpoint into memory.
+    """
+    available = check_ml_dependencies_available()
+    default_status = {
+        "model_available": available,
+        "is_trained": False,
+        "trained_at": None,
+        "num_nodes": 0,
+        "num_edges": 0,
+        "val_auc": None,
+        "epochs": 200,
+        "final_loss": None,
+        "model_parameters": None,
+        "history": [],
+    }
+
+    if not os.path.exists(STATUS_PATH):
+        return default_status
+
+    try:
+        with open(STATUS_PATH, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        default_status.update(saved)
+        default_status["model_available"] = available
+    except Exception as e:
+        logger.warning(f"Could not read GNN status metadata: {e}")
+
+    return default_status
+
+
+def _save_gnn_status_metadata(payload: Dict[str, Any]) -> None:
+    """Persist lightweight status metadata for fast dashboard/status reads."""
+    try:
+        os.makedirs(os.path.dirname(STATUS_PATH), exist_ok=True)
+        with open(STATUS_PATH, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+    except Exception as e:
+        logger.warning(f"Could not write GNN status metadata: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -92,19 +174,6 @@ def to_float(value) -> float:
 # ---------------------------------------------------------------------------
 # Model
 # ---------------------------------------------------------------------------
-class VariationalGCNEncoder(torch_nn.Module):
-    def __init__(self, in_channels: int, hidden_channels: int, out_channels: int):
-        super().__init__()
-        self.conv1 = GCNConv(in_channels, hidden_channels)
-        self.conv_mu = GCNConv(hidden_channels, out_channels)
-        self.conv_logstd = GCNConv(hidden_channels, out_channels)
-
-    def forward(self, x: torch.Tensor, edge_index: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        x = F.relu(self.conv1(x, edge_index))
-        x = F.dropout(x, training=self.training)
-        return self.conv_mu(x, edge_index), self.conv_logstd(x, edge_index)
-
-
 class GVAEAnomalyDetector:
     def __init__(
         self,
@@ -120,7 +189,7 @@ class GVAEAnomalyDetector:
         self.learning_rate = learning_rate
         self.epochs = epochs
 
-        self.feature_scaler = StandardScaler()
+        self.feature_scaler = None
         self.train_losses: List[float] = []
         self.is_trained = False
 
@@ -135,10 +204,32 @@ class GVAEAnomalyDetector:
         self.node_mapping: Dict[int, Tuple[str, str, str]] = {}
         self.reverse_mapping: Dict[Tuple[str, str, str], int] = {}
 
-        self._build_model()
+        self.encoder = None
+        self.decoder = None
+        self.model = None
+        self.optimizer = None
 
-    def _build_model(self):
+    def _build_model(self, deps: Dict[str, Any]):
         """(Re)create the network with fresh weights and a fresh optimizer."""
+        torch = deps["torch"]
+        torch_nn = deps["torch_nn"]
+        F = deps["F"]
+        GCNConv = deps["GCNConv"]
+        InnerProductDecoder = deps["InnerProductDecoder"]
+        VGAE = deps["VGAE"]
+
+        class VariationalGCNEncoder(torch_nn.Module):
+            def __init__(self, in_channels: int, hidden_channels: int, out_channels: int):
+                super().__init__()
+                self.conv1 = GCNConv(in_channels, hidden_channels)
+                self.conv_mu = GCNConv(hidden_channels, out_channels)
+                self.conv_logstd = GCNConv(hidden_channels, out_channels)
+
+            def forward(self, x, edge_index):
+                x = F.relu(self.conv1(x, edge_index))
+                x = F.dropout(x, training=self.training)
+                return self.conv_mu(x, edge_index), self.conv_logstd(x, edge_index)
+
         self.encoder = VariationalGCNEncoder(self.input_dim, self.hidden_dim, self.embedding_dim)
         self.decoder = InnerProductDecoder()
         self.model = VGAE(self.encoder, self.decoder)
@@ -170,22 +261,26 @@ class GVAEAnomalyDetector:
             logger.warning(f"Could not load fiscal years, using defaults: {e}")
         return sorted(years) or DEFAULT_START_YEARS
 
-    def extract_features_from_db(self, db, fit_scaler: bool = True) -> Tuple[np.ndarray, List[Dict]]:
+    def extract_features_from_db(self, db, deps: Dict[str, Any], fit_scaler: bool = True):
         """
         Build one feature vector per node.
 
         fit_scaler=True refits the StandardScaler (training). At detection time
         pass False so the same scaling learned during training is reused.
         """
-        logger.info("Extracting features from database...")
+        np = deps["np"]
+        StandardScaler = deps["StandardScaler"]
 
+        if self.feature_scaler is None:
+            self.feature_scaler = StandardScaler()
+
+        logger.info("Extracting features from database...")
         self.node_mapping, self.reverse_mapping = {}, {}
 
         constituencies = self._load_constituencies(db)
         start_years = self._load_fiscal_years(db)
         n_years = len(start_years)
 
-        # Load each collection once and filter in Python (datasets are small)
         allocations = list(db.allocations.find({}, {"_id": 0}))
         mp_findings = list(db.audit_findings.find({}, {"_id": 0}))
         gov_profile = db.county_leaders.find_one()
@@ -217,13 +312,13 @@ class GVAEAnomalyDetector:
 
             for idx, year in enumerate(start_years):
                 c_allocs = [a for a in allocations if a.get("constituency_slug") == slug and doc_in_year(a, year)]
-                total_allocation = sum(to_float(a.get("amount_kshm")) for a in c_allocs)  # KShM
+                total_allocation = sum(to_float(a.get("amount_kshm")) for a in c_allocs)
                 avg_allocation = total_allocation / len(c_allocs) if c_allocs else 0.0
 
                 y_findings = [f for f in c_findings_all if doc_in_year(f, year)]
                 num_findings = len(y_findings)
                 misap_count = sum(1 for f in y_findings if f.get("finding_type") == "misappropriation")
-                total_flagged = sum(to_float(f.get("amount_at_risk")) for f in y_findings)  # KShM
+                total_flagged = sum(to_float(f.get("amount_at_risk")) for f in y_findings)
 
                 is_urban = 1.0 if slug in URBAN_SLUGS else 0.0
                 year_frac = idx / max(1, n_years - 1)
@@ -236,16 +331,15 @@ class GVAEAnomalyDetector:
                     misap_count / 5.0,
                     total_flagged / 100.0,
                     year_frac,
-                    float(n_years - idx - 1),  # years before the most recent
+                    float(n_years - idx - 1),
                     1.0 if slug in NORTHERN_SLUGS else 0.0,
                     is_urban,
                     total_allocation / (num_findings + 1),
                     float(np.log1p(total_allocation)),
                     num_findings / (len(c_allocs) + 1),
-                    # Constituency-level totals: many findings carry no year
                     len(c_findings_all) / 10.0,
                     all_misap / 5.0,
-                    0.0,  # governor flag
+                    0.0,
                 ]
                 node_features.append(pad(features))
                 register({
@@ -267,12 +361,12 @@ class GVAEAnomalyDetector:
             gov_name = gov_profile.get("name") or gov_profile.get("governor") or "Governor"
             for idx, year in enumerate(start_years):
                 finances = [f for f in gov_finances if doc_in_year(f, year)]
-                total_revenue = sum(to_float(f.get("amount_kshb")) for f in finances)  # KShB
+                total_revenue = sum(to_float(f.get("amount_kshb")) for f in finances)
                 num_sources = len(finances)
 
                 y_findings = [f for f in gov_findings if doc_in_year(f, year)]
                 num_gov_findings = len(y_findings)
-                amount_flagged = sum(to_float(f.get("amount_flagged_kshm")) for f in y_findings)  # KShM
+                amount_flagged = sum(to_float(f.get("amount_flagged_kshm")) for f in y_findings)
 
                 depts = [d for d in dept_rows if doc_in_year(d, year)]
                 rates = [to_float(d.get("absorption_rate")) for d in depts]
@@ -293,11 +387,11 @@ class GVAEAnomalyDetector:
                     avg_absorption * num_departments,
                     year_frac,
                     float(n_years - idx - 1),
-                    0.0,  # region flag (n/a)
-                    0.0,  # urban flag (n/a)
+                    0.0,
+                    0.0,
                     total_revenue / (num_gov_findings + 1),
                     float(np.log1p(total_revenue)),
-                    1.0,  # governor flag
+                    1.0,
                 ]
                 node_features.append(pad(features))
                 register({
@@ -328,7 +422,10 @@ class GVAEAnomalyDetector:
     # ------------------------------------------------------------------
     # Graph construction
     # ------------------------------------------------------------------
-    def construct_graph(self, features: np.ndarray, node_info: List[Dict]) -> Data:
+    def construct_graph(self, features, node_info: List[Dict], deps: Dict[str, Any]):
+        torch = deps["torch"]
+        Data = deps["Data"]
+
         logger.info("Constructing graph...")
         n_nodes = len(node_info)
         x = torch.tensor(features, dtype=torch.float)
@@ -342,17 +439,14 @@ class GVAEAnomalyDetector:
 
                 if a["type"] == b["type"]:
                     if a["entity"] == b["entity"] and abs(a["fy_start"] - b["fy_start"]) == 1:
-                        # Temporal: the SAME entity in consecutive years
                         connect = True
                     elif (
                         a["type"] == "constituency_year"
                         and a["fy_start"] == b["fy_start"]
                         and a["is_urban"] == b["is_urban"]
                     ):
-                        # Peers: comparable constituencies in the same year
                         connect = True
                 elif a["fy_start"] == b["fy_start"]:
-                    # Governance: governor <-> constituencies in the same year
                     connect = True
 
                 if connect:
@@ -372,22 +466,25 @@ class GVAEAnomalyDetector:
     # Training
     # ------------------------------------------------------------------
     def train(self, db_connection) -> Dict[str, Any]:
+        deps = _import_ml_deps()
+        torch = deps["torch"]
+        np = deps["np"]
+        RandomLinkSplit = deps["RandomLinkSplit"]
+
         logger.info("Starting GNN model training...")
 
-        features, node_info = self.extract_features_from_db(db_connection, fit_scaler=True)
+        features, node_info = self.extract_features_from_db(db_connection, deps, fit_scaler=True)
         if len(node_info) < 3:
             return {"status": "error", "message": "Not enough data to build a graph (need at least 3 nodes)."}
 
-        data = self.construct_graph(features, node_info)
+        data = self.construct_graph(features, node_info, deps)
         num_nodes = int(data.num_nodes)
-        num_edges = int(data.edge_index.size(1))  # read BEFORE any edge splitting
+        num_edges = int(data.edge_index.size(1))
 
         torch.manual_seed(42)
         np.random.seed(42)
-        self._build_model()  # retraining starts from fresh weights
+        self._build_model(deps)
 
-        # Hold out a slice of edges for a link-prediction sanity check.
-        # (train_test_split_edges is deprecated and removes edge_index; use RandomLinkSplit.)
         val_data = None
         if num_edges // 2 >= 20:
             split = RandomLinkSplit(
@@ -398,8 +495,8 @@ class GVAEAnomalyDetector:
                 split_labels=True,
             )
             train_data, val_data, _ = split(data)
-            message_edges = train_data.edge_index          # edges used for message passing
-            train_pos_edges = train_data.pos_edge_label_index  # positives for the reconstruction loss
+            message_edges = train_data.edge_index
+            train_pos_edges = train_data.pos_edge_label_index
         else:
             message_edges = data.edge_index
             train_pos_edges = data.edge_index
@@ -446,9 +543,25 @@ class GVAEAnomalyDetector:
         self.training_history = self.training_history[-10:]
 
         try:
-            self.save_model()
-        except Exception as e:  # saving must never fail the training request
+            self.save_model(deps)
+        except Exception as e:
             logger.warning(f"Could not save model: {e}")
+
+        _save_gnn_status_metadata({
+            "is_trained": True,
+            "trained_at": self.trained_at,
+            "num_nodes": self.num_nodes,
+            "num_edges": self.num_edges,
+            "val_auc": self.val_auc,
+            "epochs": self.epochs,
+            "final_loss": self.train_losses[-1] if self.train_losses else None,
+            "model_parameters": {
+                "input_dim": self.input_dim,
+                "hidden_dim": self.hidden_dim,
+                "embedding_dim": self.embedding_dim,
+            },
+            "history": list(reversed(self.training_history)),
+        })
 
         logger.info("Training completed!")
         return {
@@ -466,45 +579,49 @@ class GVAEAnomalyDetector:
     # Detection
     # ------------------------------------------------------------------
     def detect_anomalies(self, db_connection) -> Dict[str, Any]:
+        deps = _import_ml_deps()
+        torch = deps["torch"]
+        np = deps["np"]
+        pairwise_distances = deps["pairwise_distances"]
+        IsolationForest = deps["IsolationForest"]
+
         if not self.is_trained:
-            logger.info("Model not trained, initiating training...")
-            train_result = self.train(db_connection)
-            if train_result["status"] != "success":
-                return train_result
+            loaded = self.load_model(deps)
+            if not loaded:
+                logger.info("Model not trained, initiating training...")
+                train_result = self.train(db_connection)
+                if train_result["status"] != "success":
+                    return train_result
 
         logger.info("Detecting anomalies...")
 
-        # Reuse the scaler fitted during training
-        features, node_info = self.extract_features_from_db(db_connection, fit_scaler=False)
+        features, node_info = self.extract_features_from_db(db_connection, deps, fit_scaler=False)
         n = len(node_info)
         if n < 3:
             return {"status": "error", "message": "Not enough data to run detection."}
-        data = self.construct_graph(features, node_info)
+        data = self.construct_graph(features, node_info, deps)
 
         self.model.eval()
         with torch.no_grad():
             z = self.model.encode(data.x, data.edge_index)
-            adj_pred = self.model.decoder.forward_all(z, sigmoid=True)  # dense n x n probabilities
+            adj_pred = self.model.decoder.forward_all(z, sigmoid=True)
 
         z_np = z.cpu().numpy()
         adj_np = adj_pred.cpu().numpy()
 
-        # 1) Connectivity reconstruction error per node
         actual = np.zeros((n, n), dtype=np.float32)
         ei = data.edge_index.cpu().numpy()
         actual[ei[0], ei[1]] = 1.0
         recon_error = np.mean((actual - adj_np) ** 2, axis=1)
 
-        # 2) Mean distance to the k nearest neighbours in embedding space
         k = min(5, n - 1)
         distances = pairwise_distances(z_np)
         knn_distance = np.mean(np.sort(distances, axis=1)[:, 1 : k + 1], axis=1)
 
-        # 3) Isolation Forest (continuous score; higher = more anomalous)
         iso = IsolationForest(contamination=0.1, random_state=42).fit(z_np)
         iso_score = -iso.score_samples(z_np)
 
-        def normalize(arr: np.ndarray) -> np.ndarray:
+        def normalize(arr):
             span = np.max(arr) - np.min(arr)
             return np.zeros_like(arr) if span == 0 else (arr - np.min(arr)) / span
 
@@ -560,7 +677,6 @@ class GVAEAnomalyDetector:
         }
 
     def _generate_anomaly_explanation(self, info: Dict, anomaly_score: float) -> str:
-        """Human-readable reasons. Amounts are stored in KShM (constituency/flags) and KShB (revenue)."""
         reasons = []
         node_type = info.get("type", "unknown")
 
@@ -603,13 +719,14 @@ class GVAEAnomalyDetector:
         return f"{prefix}: " + "; ".join(reasons)
 
     # ------------------------------------------------------------------
-    # Persistence (so a Flask restart doesn't wipe the trained model)
+    # Persistence
     # ------------------------------------------------------------------
-    def save_model(self, filepath: str = MODEL_PATH) -> bool:
+    def save_model(self, deps: Dict[str, Any], filepath: str = MODEL_PATH) -> bool:
         if not self.is_trained:
             logger.warning("Cannot save model: model not trained yet")
             return False
 
+        torch = deps["torch"]
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
         scaler = self.feature_scaler
         torch.save(
@@ -635,20 +752,27 @@ class GVAEAnomalyDetector:
         logger.info(f"Model saved to {filepath}")
         return True
 
-    def load_model(self, filepath: str = MODEL_PATH) -> bool:
+    def load_model(self, deps: Dict[str, Any] = None, filepath: str = MODEL_PATH) -> bool:
         if not os.path.exists(filepath):
             return False
 
+        if deps is None:
+            deps = _import_ml_deps()
+
+        torch = deps["torch"]
+        np = deps["np"]
+        StandardScaler = deps["StandardScaler"]
+
         try:
             ckpt = torch.load(filepath, map_location="cpu", weights_only=True)
-        except TypeError:  # older torch without weights_only
+        except TypeError:
             ckpt = torch.load(filepath, map_location="cpu")
 
         self.input_dim = ckpt["input_dim"]
         self.hidden_dim = ckpt["hidden_dim"]
         self.embedding_dim = ckpt["embedding_dim"]
         self.epochs = ckpt.get("epochs", self.epochs)
-        self._build_model()
+        self._build_model(deps)
         self.model.load_state_dict(ckpt["model_state_dict"])
 
         scaler = StandardScaler()
@@ -673,16 +797,6 @@ class GVAEAnomalyDetector:
         return True
 
 
-# Global instance reused across requests
-gnn_detector = None
-
-
 def get_gnn_detector() -> GVAEAnomalyDetector:
-    global gnn_detector
-    if gnn_detector is None:
-        gnn_detector = GVAEAnomalyDetector()
-        try:
-            gnn_detector.load_model()
-        except Exception as e:
-            logger.warning(f"Could not load saved model: {e}")
-    return gnn_detector
+    """Create a fresh detector instance on demand (no global PyTorch state kept in RAM)."""
+    return GVAEAnomalyDetector()
