@@ -1,4 +1,4 @@
-import { useMemo, useState, useEffect, useCallback } from 'react'
+import { useMemo, useState, useEffect, useCallback, useRef } from 'react'
 import { FileText, Download, Eye, AlertCircle, X } from 'lucide-react'
 import { Card, Button, Toast } from '../components/ui'
 import { SearchBar, Select, FilterBar } from '../components/Filters'
@@ -15,50 +15,62 @@ export default function Reports() {
   const [previewTitle, setPreviewTitle] = useState('')
   const [previewReport, setPreviewReport] = useState(null)
 
+  const previewUrlRef = useRef(null)
+  previewUrlRef.current = previewUrl
+
   // Fetch reports from backend with persistent caching
   const { data: reportsData, isLoading: loading, error } = useSharedAsyncData(
     'reports-list',
     async () => {
       const response = await fetch(`${APIService.baseURL}/reports/`)
-      if (response.ok) {
-        const data = await response.json()
-        // The API returns the list directly, not wrapped in {reports: [...]}
-        return Array.isArray(data) ? data : (data.reports || data.data || [])
-      } else {
+      if (!response.ok) {
         console.warn('Failed to fetch reports from API:', response.status)
         throw new Error('Failed to load reports')
       }
+      const data = await response.json()
+      return Array.isArray(data) ? data : (data.reports || data.data || [])
     },
     { cacheTime: 10 * 60 * 1000 }
   )
   const reportsList = reportsData || []
 
   const filtered = useMemo(() => reportsList.filter((r) =>
-    (!q || r.title.toLowerCase().includes(q.toLowerCase())) &&
+    (!q || r.title?.toLowerCase().includes(q.toLowerCase())) &&
     (!category || r.category === category) &&
     (!fy || r.financialYear === fy)
   ), [q, category, fy, reportsList])
 
   const { page, setPage, totalPages, pageItems } = usePagination(filtered, 6)
 
+  const revokeUrl = useCallback((url) => {
+    if (url && url.startsWith('blob:')) {
+      window.URL.revokeObjectURL(url)
+    }
+  }, [])
+
   const closePreview = useCallback(() => {
     setPreviewUrl((currentUrl) => {
-      if (currentUrl) {
-        window.URL.revokeObjectURL(currentUrl)
-      }
+      revokeUrl(currentUrl)
       return null
     })
     setPreviewTitle('')
     setPreviewReport(null)
-  }, [])
+  }, [revokeUrl])
 
   useEffect(() => {
     return () => {
-      if (previewUrl) {
-        window.URL.revokeObjectURL(previewUrl)
-      }
+      revokeUrl(previewUrlRef.current)
     }
-  }, [previewUrl])
+  }, [revokeUrl])
+
+  const fetchBlobFromEndpoint = async (path, fallbackErrorMessage) => {
+    const response = await fetch(`${APIService.baseURL}${path}`)
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({}))
+      throw new Error(err.error || err.details || fallbackErrorMessage)
+    }
+    return await response.blob()
+  }
 
   const fetchReportBlob = async (report) => {
     switch (report.reportType) {
@@ -76,20 +88,10 @@ export default function Reports() {
         return await APIService.downloadCountyPDFReport()
       }
       case 'audit_findings': {
-        const response = await fetch(`${APIService.baseURL}/reports/audit/findings`)
-        if (!response.ok) {
-          const err = await response.json().catch(() => ({}))
-          throw new Error(err.error || err.details || 'Failed to generate audit report')
-        }
-        return await response.blob()
+        return await fetchBlobFromEndpoint('/reports/audit/findings', 'Failed to generate audit report')
       }
       case 'financial_summary': {
-        const response = await fetch(`${APIService.baseURL}/reports/financial/summary`)
-        if (!response.ok) {
-          const err = await response.json().catch(() => ({}))
-          throw new Error(err.error || err.details || 'Failed to generate financial report')
-        }
-        return await response.blob()
+        return await fetchBlobFromEndpoint('/reports/financial/summary', 'Failed to generate financial report')
       }
       default:
         throw new Error(`Unknown report type: ${report.reportType}`)
@@ -119,26 +121,27 @@ export default function Reports() {
 
   // Download report based on its type
   const handleDownload = async (report) => {
+    let url = null
     try {
       setToast({ type: 'info', message: `Generating ${report.title}...` })
 
       const blob = await fetchReportBlob(report)
       const filename = getReportFilename(report)
 
-      // Create download link
-      const url = window.URL.createObjectURL(blob)
+      url = window.URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
       link.download = filename
       document.body.appendChild(link)
       link.click()
-      window.URL.revokeObjectURL(url)
       document.body.removeChild(link)
 
       setToast({ type: 'success', message: `${report.title} downloaded successfully!` })
     } catch (err) {
       console.error('Error downloading report:', err)
       setToast({ type: 'error', message: err.message || 'Failed to download report' })
+    } finally {
+      revokeUrl(url)
     }
   }
 
@@ -152,19 +155,19 @@ export default function Reports() {
         ? blob
         : new Blob([blob], { type: 'application/pdf' })
 
-      const url = window.URL.createObjectURL(pdfBlob)
-      if (previewUrl) {
-        window.URL.revokeObjectURL(previewUrl)
-      }
+      const nextUrl = window.URL.createObjectURL(pdfBlob)
+      revokeUrl(previewUrlRef.current)
 
       setPreviewTitle(report.title)
       setPreviewReport(report)
-      setPreviewUrl(url)
+      setPreviewUrl(nextUrl)
     } catch (err) {
       console.error('Error previewing report:', err)
       setToast({ type: 'error', message: err.message || 'Failed to preview report' })
     }
   }
+
+  const errorMessage = error ? (error.message || String(error)) : ''
 
   return (
     <div className="max-w-content mx-auto px-4 sm:px-6 py-8">
@@ -178,22 +181,22 @@ export default function Reports() {
         </div>
       )}
 
-      {error && !loading && (
+      {errorMessage && !loading && (
         <div className="text-center py-8">
           <AlertCircle className="mx-auto h-12 w-12 text-clay-500 mb-4" />
-          <p className="text-ink-danger mb-4">{error}</p>
+          <p className="text-ink-danger mb-4">{errorMessage}</p>
           <button onClick={() => window.location.reload()} className="btn btn-outline">
             Try again
           </button>
         </div>
       )}
 
-      {!loading && !error && (
+      {!loading && !errorMessage && (
         <>
           <div className="mb-4"><SearchBar value={q} onChange={setQ} placeholder="Search reports" /></div>
           <FilterBar>
-            <Select label="Report type" value={category} onChange={setCategory} options={[...new Set(reportsList.map((r) => r.category))]} />
-            <Select label="Financial year" value={fy} onChange={setFy} options={[...new Set(reportsList.map((r) => r.financialYear))]} />
+            <Select label="Report type" value={category} onChange={setCategory} options={[...new Set(reportsList.map((r) => r.category).filter(Boolean))]} />
+            <Select label="Financial year" value={fy} onChange={setFy} options={[...new Set(reportsList.map((r) => r.financialYear).filter(Boolean))]} />
           </FilterBar>
 
           {filtered.length === 0 ? (

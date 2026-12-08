@@ -1,10 +1,9 @@
 import os
-from flask import Flask, jsonify, request
-from pymongo import MongoClient
-from datetime import datetime
+from flask import Flask, jsonify
 from flask_cors import CORS
 from flask_jwt_extended import JWTManager
 from dotenv import load_dotenv
+
 load_dotenv()
 
 # api blueprints
@@ -15,12 +14,32 @@ from api.constituency import constituency_bp
 from api.governors import governor_bp
 from api.ai_engine import ai_bp
 from api.ai_engine.core.auth import init_ai_auth_and_rate_limiting
-import sys
+
+
+def _get_allowed_origins() -> list[str]:
+    defaults = ["http://localhost:5173", "http://127.0.0.1:5173"]
+    extra_origins = []
+
+    frontend_url = os.getenv("FRONTEND_URL", "").strip()
+    if frontend_url:
+        extra_origins.append(frontend_url.rstrip("/"))
+
+    cors_origins = os.getenv("CORS_ORIGINS", "").strip()
+    if cors_origins:
+        for origin in cors_origins.split(","):
+            cleaned = origin.strip().rstrip("/")
+            if cleaned:
+                extra_origins.append(cleaned)
+
+    # Preserve order while deduplicating
+    return list(dict.fromkeys(extra_origins + defaults))
 
 
 def create_app() -> Flask:
     app = Flask(__name__)
     app.url_map.strict_slashes = False
+
+    is_prod = os.getenv("FLASK_ENV") == "production" or os.getenv("RENDER") == "true"
 
     app.config["MONGODB_URI"] = os.getenv("MONGODB_URI")
     app.config["JWT_SECRET_KEY"] = os.getenv("JWT_SECRET_KEY", "dev-secret-change-in-prod")
@@ -28,10 +47,12 @@ def create_app() -> Flask:
     app.config["OLLAMA_HOST"] = os.getenv("OLLAMA_HOST", "http://localhost:11434")
     app.config["OLLAMA_MODEL"] = os.getenv("OLLAMA_MODEL", "qwen")
 
+    allowed_origins = _get_allowed_origins()
+
     # Configure CORS explicitly for all API routes, methods, and Authorization headers
     CORS(
         app,
-        resources={r"/api/*": {"origins": ["http://localhost:5173", "http://127.0.0.1:5173"]}},
+        resources={r"/api/*": {"origins": allowed_origins}},
         methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type", "Authorization"],
         supports_credentials=True,
@@ -58,7 +79,10 @@ def create_app() -> Flask:
 
     @app.errorhandler(500)
     def server_error(e):
-        return jsonify({"error": "internal server error", "detail": str(e)}), 500
+        payload = {"error": "internal server error"}
+        if not is_prod:
+            payload["detail"] = str(e)
+        return jsonify(payload), 500
 
     @app.route("/")
     def root():
@@ -66,13 +90,14 @@ def create_app() -> Flask:
 
     @app.route("/health")
     def health():
-        mongodb_uri = os.getenv("MONGODB_URI", "MONGO_URI")
-        mongodb_db = os.getenv("MONGODB_DB", "not_set")
         return jsonify({"status": "ok", "service": "Accountability"})
 
     return app
 
 
+app = create_app()
+
 if __name__ == "__main__":
-    app = create_app()
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    port = int(os.getenv("PORT", 5000))
+    debug_mode = os.getenv("FLASK_DEBUG", "false").lower() == "true"
+    app.run(host="0.0.0.0", port=port, debug=debug_mode)
