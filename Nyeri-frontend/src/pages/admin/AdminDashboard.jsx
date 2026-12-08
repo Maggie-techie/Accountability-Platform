@@ -7,6 +7,7 @@ import { useSharedAsyncData } from '../../hooks/useAsyncData'
 import APIService from '../../services/api'
 
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+const REQUEST_TIMEOUT_MS = 20000
 
 // The API wraps payloads as { success, data }. Unwrap safely.
 const unwrap = (json) => (json && typeof json === 'object' && 'data' in json ? json.data : json)
@@ -41,10 +42,27 @@ const buildWeeklyImports = (imports) => {
   return DAYS.map((day) => ({ day, imports: counts[day] }))
 }
 
+const fetchWithTimeout = async (url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) => {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...options, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export default function AdminDashboard() {
   const [warnings, setWarnings] = useState([])
-  // Use ref to track previous warnings and avoid infinite loop from new array references
   const prevWarningsRef = useRef([])
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   // Use shared async data hook with 10-minute cache (matching backend TTL)
   const fetchDashboardData = useCallback(async () => {
@@ -53,7 +71,7 @@ export default function AdminDashboard() {
     if (token) headers['Authorization'] = `Bearer ${token}`
 
     const getJson = async (path) => {
-      const res = await fetch(`${APIService.baseURL}${path}`, { headers })
+      const res = await fetchWithTimeout(`${APIService.baseURL}${path}`, { headers })
       if (!res.ok) throw new Error(`${path} returned ${res.status}`)
       return unwrap(await res.json())
     }
@@ -68,7 +86,11 @@ export default function AdminDashboard() {
     const newWarnings = []
 
     if (summaryResult.status === 'rejected') {
-      throw new Error(`Failed to fetch summary: ${summaryResult.reason?.message ?? 'unknown error'}`)
+      const reason =
+        summaryResult.reason?.name === 'AbortError'
+          ? 'Request timed out while loading summary.'
+          : summaryResult.reason?.message ?? 'unknown error'
+      throw new Error(`Failed to fetch summary: ${reason}`)
     }
     const summary = summaryResult.value ?? {}
 
@@ -81,10 +103,13 @@ export default function AdminDashboard() {
       console.warn('Import history failed:', importsResult.reason)
     }
 
-    // Anomalies: general endpoint first, then a constituency fallback
+    // Anomalies
     let anomalies = []
     if (anomaliesResult.status === 'fulfilled') {
       anomalies = toArray(anomaliesResult.value, 'anomalies')
+    } else {
+      newWarnings.push('Anomaly overview is unavailable.')
+      console.warn('Anomalies failed:', anomaliesResult.reason)
     }
 
     return { summary, imports, anomalies, warnings: newWarnings }
@@ -105,11 +130,11 @@ export default function AdminDashboard() {
   const fetchedWarnings = data?.warnings ?? []
   const weeklyImports = useMemo(() => buildWeeklyImports(importHistory), [importHistory])
 
-  // Merge warnings - only update if content actually changed (not just reference)
+  // Merge warnings - only update if content actually changed and component is mounted
   useEffect(() => {
+    if (!mountedRef.current) return
     const prev = prevWarningsRef.current
     const curr = fetchedWarnings
-    // Simple content comparison
     const changed = prev.length !== curr.length || prev.some((w, i) => w !== curr[i])
     if (changed) {
       prevWarningsRef.current = curr
@@ -158,7 +183,6 @@ export default function AdminDashboard() {
   const recentFindings = toArray(adminSummary.recent_findings)
   const flaggedRecent = recentFindings.filter((f) => f?.finding_type?.toLowerCase() === 'misappropriation').length
 
-  // Prefer backend values if they are ever added; otherwise derive or show a neutral default.
   const validationStatus =
     adminSummary.validation_status ??
     adminSummary.validationStatus ??
