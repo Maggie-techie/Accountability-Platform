@@ -8,74 +8,95 @@ const LEADER_REVIEW_CATEGORIES = [
   'Audit Accountability',
 ];
 
-const FALLBACK_LEADERS = [
+const DEFAULT_LEADERS = [
   {
     id: 'governor',
     type: 'governor',
-    name: 'County Governor',
+    title: 'County Governor',
+    leaderName: 'H.E. Mutahi Kahiga',
     role: 'County Governor • Nyeri County',
     constituency_slug: '',
   },
   {
     id: 'tetu',
     type: 'constituency',
-    name: 'Tetu MP',
+    title: 'Tetu MP',
+    leaderName: 'Hon. Geoffrey Wandeto',
     role: 'Member of Parliament • Tetu Constituency',
     constituency_slug: 'tetu',
   },
   {
     id: 'kieni',
     type: 'constituency',
-    name: 'Kieni MP',
+    title: 'Kieni MP',
+    leaderName: "Hon. Njoroge Wainaina 'Cieni'",
     role: 'Member of Parliament • Kieni Constituency',
     constituency_slug: 'kieni',
   },
   {
     id: 'mathira',
     type: 'constituency',
-    name: 'Mathira MP',
+    title: 'Mathira MP',
+    leaderName: 'Hon. Eric Mwangi Wamumbi',
     role: 'Member of Parliament • Mathira Constituency',
     constituency_slug: 'mathira',
   },
   {
     id: 'othaya',
     type: 'constituency',
-    name: 'Othaya MP',
+    title: 'Othaya MP',
+    leaderName: 'Hon. Michael Wambugu Wainaina',
     role: 'Member of Parliament • Othaya Constituency',
     constituency_slug: 'othaya',
   },
   {
     id: 'mukurweini',
     type: 'constituency',
-    name: 'Mukurweini MP',
+    title: 'Mukurweini MP',
+    leaderName: 'Hon. John Kaguchia',
     role: 'Member of Parliament • Mukurweini Constituency',
     constituency_slug: 'mukurweini',
   },
   {
     id: 'nyeri_town',
     type: 'constituency',
-    name: 'Nyeri Town MP',
+    title: 'Nyeri Town MP',
+    leaderName: 'Hon. Duncan Mathenge Maina',
     role: 'Member of Parliament • Nyeri Town Constituency',
     constituency_slug: 'nyeri_town',
   },
 ];
 
-function extractLeaderName(data, fallback) {
-  if (!data || typeof data !== 'object') return fallback;
+function normalizeLeaderKey(raw) {
+  const key = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/-/g, '_')
+    .replace(/\s+/g, '_');
+
+  if (key === 'mukuruweini') return 'mukurweini';
+  if (key === 'nyeri' || key === 'nyeri_town_constituency') return 'nyeri_town';
+  if (key.includes('governor')) return 'governor';
+  return key;
+}
+
+function extractName(obj) {
+  if (!obj || typeof obj !== 'object') return '';
   return (
-    data.governor_name ||
-    data.governor ||
-    data.mp_name ||
-    data.leader_name ||
-    data.name ||
-    fallback
+    obj.governor_name ||
+    obj.governor ||
+    obj.mp_name ||
+    obj.leader_name ||
+    obj.name ||
+    ''
   );
 }
 
 export default function Reviews() {
-  const [reviews, setReviews] = useState([]);
-  const [leaderRankings, setLeaderRankings] = useState([]);
-  const [leaders, setLeaders] = useState(FALLBACK_LEADERS);
+  const [allReviews, setAllReviews] = useState([]);
+  const [visibleReviews, setVisibleReviews] = useState([]);
+  const [backendRankings, setBackendRankings] = useState([]);
+  const [leaders, setLeaders] = useState(DEFAULT_LEADERS);
   const [filterLeaderId, setFilterLeaderId] = useState('All');
   const [filterCategory, setFilterCategory] = useState('All');
   const [loading, setLoading] = useState(true);
@@ -89,64 +110,61 @@ export default function Reviews() {
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState({ type: '', text: '' });
 
-  // Load actual Governor & Constituency MP names from API
+  // Load live Governor and MP names from API using the same endpoints as Rankings.jsx
   useEffect(() => {
     let active = true;
 
-    const loadLeaders = async () => {
-      const updated = FALLBACK_LEADERS.map((item) => ({ ...item }));
+    const fetchLeaderNames = async () => {
+      const updated = DEFAULT_LEADERS.map((l) => ({ ...l }));
 
       try {
-        if (typeof apiService.getGovernor === 'function') {
-          const govRes = await apiService.getGovernor().catch(() => null);
-          const govObj = govRes?.data?.governor || govRes?.governor || govRes?.data || govRes;
-          const govName = extractLeaderName(govObj, '');
-          if (govName) {
-            updated[0] = {
-              ...updated[0],
-              name: govName,
-              role: 'County Governor • Nyeri County',
-            };
+        if (typeof apiService.getCountyDashboard === 'function') {
+          const dash = await apiService.getCountyDashboard().catch(() => null);
+          const govName =
+            extractName(dash?.governor) ||
+            extractName(dash?.county) ||
+            extractName(dash?.data) ||
+            extractName(dash);
+          if (govName && !govName.toLowerCase().includes('county governor')) {
+            updated[0].leaderName = govName;
+          }
+        } else if (typeof apiService.getGovernor === 'function') {
+          const gov = await apiService.getGovernor().catch(() => null);
+          const govName = extractName(gov?.data || gov?.governor || gov);
+          if (govName && !govName.toLowerCase().includes('county governor')) {
+            updated[0].leaderName = govName;
           }
         }
       } catch {
-        // Keep fallback
+        // Keep default Governor name
       }
 
       try {
-        if (typeof apiService.getConstituencies === 'function') {
-          const constRes = await apiService.getConstituencies({ limit: 50 }).catch(() => null);
-          const items = constRes?.constituencies || constRes?.data || (Array.isArray(constRes) ? constRes : []);
+        const constRes =
+          typeof apiService.getAllConstituencies === 'function'
+            ? await apiService.getAllConstituencies({ limit: 50 }).catch(() => null)
+            : null;
+        const list = constRes?.constituencies || (Array.isArray(constRes) ? constRes : []);
 
-          for (let i = 1; i < updated.length; i++) {
-            const target = updated[i];
-            const match = items.find(
-              (c) => String(c.slug || c.constituency_slug || '').toLowerCase() === target.id
+        await Promise.all(
+          updated.slice(1).map(async (leader, idx) => {
+            const match = list.find(
+              (c) => normalizeLeaderKey(c.slug) === leader.id
             );
-
-            let mpName = '';
-            if (match) {
-              mpName = extractLeaderName(match.mp, '') || extractLeaderName(match, '');
-            }
+            let mpName = match?.mp?.name || match?.mp_name || '';
 
             if (!mpName && typeof apiService.getMPByConstituency === 'function') {
-              const mpRes = await apiService.getMPByConstituency(target.id).catch(() => null);
-              const mpObj = mpRes?.mp || mpRes?.data || mpRes;
-              mpName = extractLeaderName(mpObj, '');
+              const mpRes = await apiService.getMPByConstituency(leader.id).catch(() => null);
+              mpName = extractName(mpRes?.mp || mpRes?.data || mpRes);
             }
 
-            if (mpName && !mpName.toLowerCase().startsWith('mp —')) {
-              const constLabel = match?.name || target.id.replace('_', ' ');
-              updated[i] = {
-                ...target,
-                name: mpName,
-                role: `Member of Parliament • ${constLabel} Constituency`,
-              };
+            if (mpName && mpName !== 'N/A' && !mpName.toLowerCase().startsWith('mp')) {
+              updated[idx + 1].leaderName = mpName;
             }
-          }
-        }
+          })
+        );
       } catch {
-        // Keep fallback
+        // Keep default MP names
       }
 
       if (active) {
@@ -154,7 +172,7 @@ export default function Reviews() {
       }
     };
 
-    loadLeaders();
+    fetchLeaderNames();
     return () => {
       active = false;
     };
@@ -163,14 +181,29 @@ export default function Reviews() {
   const loadReviews = async (leaderId = filterLeaderId, selectedCategory = filterCategory) => {
     setLoading(true);
     try {
-      const params = { category: selectedCategory, limit: 30 };
-      if (leaderId && leaderId !== 'All') {
-        params.leader_id = leaderId;
-      }
-      const res = await apiService.getReviews(params);
-      setReviews(res.reviews || []);
-      if (Array.isArray(res.leader_rankings)) {
-        setLeaderRankings(res.leader_rankings);
+      // Always fetch unfiltered reviews for accurate per-leader ranking totals,
+      // plus filtered reviews when a leader/category filter is active.
+      const [unfilteredRes, filteredRes] = await Promise.all([
+        apiService.getReviews({ limit: 200 }),
+        leaderId !== 'All' || selectedCategory !== 'All'
+          ? apiService.getReviews({
+              ...(leaderId !== 'All' ? { leader_id: leaderId } : {}),
+              ...(selectedCategory !== 'All' ? { category: selectedCategory } : {}),
+              limit: 100,
+            })
+          : Promise.resolve(null),
+      ]);
+
+      const fullList = unfilteredRes?.reviews || [];
+      setAllReviews(fullList);
+      setBackendRankings(
+        Array.isArray(unfilteredRes?.leader_rankings) ? unfilteredRes.leader_rankings : []
+      );
+
+      if (filteredRes) {
+        setVisibleReviews(filteredRes.reviews || []);
+      } else {
+        setVisibleReviews(fullList);
       }
     } catch (err) {
       setFeedback({ type: 'error', text: err.message || 'Could not load leader reviews.' });
@@ -183,26 +216,57 @@ export default function Reviews() {
     loadReviews(filterLeaderId, filterCategory);
   }, [filterLeaderId, filterCategory]);
 
-  // Merge API rankings with leaders so each leader shows their actual name and individual average
+  // Aggregate per-leader ratings directly from reviews (with backend leader_rankings fallback)
   const mergedRankings = useMemo(() => {
-    const rankMap = new Map(leaderRankings.map((r) => [r.leader_id, r]));
+    const clientAgg = new Map();
+
+    allReviews.forEach((rev) => {
+      const key = normalizeLeaderKey(rev.leader_id || rev.constituency_slug);
+      if (!key) return;
+      const numericRating = Number(rev.rating);
+      if (!Number.isFinite(numericRating) || numericRating <= 0) return;
+
+      const prev = clientAgg.get(key) || { sum: 0, count: 0 };
+      clientAgg.set(key, {
+        sum: prev.sum + numericRating,
+        count: prev.count + 1,
+      });
+    });
+
+    const backendMap = new Map(
+      backendRankings.map((r) => [normalizeLeaderKey(r.leader_id), r])
+    );
+
     return leaders
       .map((leader) => {
-        const found = rankMap.get(leader.id);
+        const local = clientAgg.get(leader.id);
+        const remote = backendMap.get(leader.id);
+
+        let count = 0;
+        let avg = 0;
+
+        if (local && local.count > 0) {
+          count = local.count;
+          avg = Math.round((local.sum / local.count) * 10) / 10;
+        } else if (remote && Number(remote.review_count) > 0) {
+          count = Number(remote.review_count);
+          avg = Number(remote.average_rating || 0);
+        }
+
         return {
           leader_id: leader.id,
-          leader_name: leader.name,
-          leader_type: leader.type,
+          title: leader.title,
+          leaderName: leader.leaderName,
           role: leader.role,
-          average_rating: found ? Number(found.average_rating || 0) : 0,
-          review_count: found ? Number(found.review_count || 0) : 0,
+          average_rating: avg,
+          review_count: count,
         };
       })
       .sort((a, b) => {
         if (b.average_rating !== a.average_rating) return b.average_rating - a.average_rating;
         return b.review_count - a.review_count;
       });
-  }, [leaders, leaderRankings]);
+  }, [leaders, allReviews, backendRankings]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -221,7 +285,7 @@ export default function Reviews() {
         author_name: authorName.trim() || 'Nyeri Citizen',
         leader_id: chosenLeader.id,
         leader_type: chosenLeader.type,
-        leader_name: chosenLeader.name,
+        leader_name: `${chosenLeader.title} — ${chosenLeader.leaderName}`,
         constituency_slug: chosenLeader.constituency_slug,
         category,
         rating,
@@ -229,7 +293,9 @@ export default function Reviews() {
       });
       setFeedback({
         type: 'success',
-        text: res.message || `Your rating for ${chosenLeader.name} is now live!`,
+        text:
+          res.message ||
+          `Your rating for ${chosenLeader.title} (${chosenLeader.leaderName}) is now live!`,
       });
       setMessage('');
       setAuthorName('');
@@ -256,9 +322,18 @@ export default function Reviews() {
     return 'bg-rose-600';
   };
 
+  const formatReviewLeaderBadge = (rev) => {
+    const key = normalizeLeaderKey(rev.leader_id || rev.constituency_slug);
+    const matchedLeader = leaders.find((l) => l.id === key);
+    if (matchedLeader) {
+      return `${matchedLeader.title} — ${matchedLeader.leaderName}`;
+    }
+    return rev.leader_name || 'County Leader';
+  };
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
-      {/* Header (Overall average removed so focus stays on individual leaders) */}
+      {/* Header */}
       <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
         <span className="inline-block text-xs font-semibold uppercase tracking-wider text-emerald-700 bg-emerald-50 px-3 py-1 rounded-full mb-2">
           Public Accountability Ratings
@@ -269,7 +344,7 @@ export default function Reviews() {
         <p className="mt-1 text-slate-600 max-w-3xl">
           Rate and review Nyeri County leaders—the Governor and Constituency MPs—based on project
           delivery, budget transparency, and audit accountability. Each leader&apos;s average
-          rating is calculated individually.
+          rating is tracked individually.
         </p>
       </div>
 
@@ -319,7 +394,7 @@ export default function Reviews() {
                     </span>
                     <div className="min-w-0">
                       <div className="font-bold text-slate-900 text-sm truncate">
-                        {item.leader_name}
+                        {item.title} — <span className="text-emerald-800">{item.leaderName}</span>
                       </div>
                       <div className="text-xs text-slate-500 truncate">{item.role}</div>
                     </div>
@@ -385,7 +460,7 @@ export default function Reviews() {
               >
                 {leaders.map((leader) => (
                   <option key={leader.id} value={leader.id}>
-                    {leader.name} — {leader.role}
+                    {leader.title} — {leader.leaderName}
                   </option>
                 ))}
               </select>
@@ -495,13 +570,13 @@ export default function Reviews() {
                 <div key={n} className="h-28 rounded-2xl bg-slate-100 animate-pulse" />
               ))}
             </div>
-          ) : reviews.length === 0 ? (
+          ) : visibleReviews.length === 0 ? (
             <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-slate-500 text-sm">
               No citizen ratings match this filter yet. Be the first to rate this leader!
             </div>
           ) : (
             <div className="space-y-4">
-              {reviews.map((rev) => (
+              {visibleReviews.map((rev) => (
                 <article
                   key={rev._id}
                   className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-2"
@@ -511,10 +586,7 @@ export default function Reviews() {
                       <span className="font-bold text-slate-900">{rev.author_name}</span>
                       <span className="text-xs text-slate-400">rated</span>
                       <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-slate-900 text-white">
-                        {rev.leader_name ||
-                          (rev.constituency_slug
-                            ? `${rev.constituency_slug.replace('_', ' ')} MP`
-                            : 'County Governor')}
+                        {formatReviewLeaderBadge(rev)}
                       </span>
                       <span className="px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">
                         {rev.category}

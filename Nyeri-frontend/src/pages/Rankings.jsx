@@ -53,10 +53,10 @@ function getOagOpinionBadgeClass(opinion) {
 
 function getOagOpinionBarClass(opinion) {
   const tier = getOagOpinionTier(opinion);
-  if (tier === 'adverse') return 'bg-rose-600';
-  if (tier === 'qualified') return 'bg-amber-500';
-  if (tier === 'unqualified') return 'bg-emerald-600';
-  return 'bg-slate-500';
+  if (tier === 'adverse') return 'bg-rose-300';
+  if (tier === 'qualified') return 'bg-amber-300';
+  if (tier === 'unqualified') return 'bg-emerald-300';
+  return 'bg-slate-300';
 }
 
 function getScoreTier(score, slug = '', category = 'accountability') {
@@ -349,9 +349,9 @@ export default function Rankings() {
                         MP: <span className="font-medium text-slate-800">{item.mp_name}</span> ({item.party})
                       </p>
 
-                      {/* Podium Progress Bar Matched to OAG Opinion Color */}
+                      {/* Podium Progress Bar Matched to OAG Opinion Pastel Tone */}
                       <div className="mt-3">
-                        <div className="w-full h-3 bg-slate-200/90 rounded-full overflow-hidden ring-1 ring-inset ring-slate-300">
+                        <div className="w-full h-3 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
                           <div
                             className={`h-full rounded-full transition-all duration-300 ${getOagOpinionBarClass(
                               item.oag_opinion
@@ -466,7 +466,7 @@ export default function Rankings() {
                         </td>
                         <td className="px-4 py-3.5 text-right">
                           <div className="inline-flex items-center gap-3">
-                            <div className="w-28 sm:w-32 bg-slate-200/90 rounded-full h-3 overflow-hidden ring-1 ring-inset ring-slate-300">
+                            <div className="w-28 sm:w-32 bg-slate-100 rounded-full h-3 overflow-hidden border border-slate-200">
                               <div
                                 className={`h-full rounded-full transition-all duration-300 ${getOagOpinionBarClass(
                                   row.oag_opinion
