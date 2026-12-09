@@ -1,6 +1,7 @@
 import os
 import re
 import requests
+from datetime import datetime, timezone
 from dotenv import load_dotenv
 from flask import Blueprint, request, current_app, jsonify
 from flask_jwt_extended import jwt_required, create_access_token, get_jwt_identity
@@ -24,6 +25,7 @@ def _get_serializer():
 
 
 def _send_reset_email(to_email, reset_url):
+    """Attempt to send reset email via Resend HTTPS API. Returns True on success, False otherwise."""
     resend_api_key = os.getenv("RESEND_API_KEY", "").strip()
     mail_from = (
         os.getenv("MAIL_FROM", "").strip()
@@ -46,24 +48,32 @@ def _send_reset_email(to_email, reset_url):
             f"To: {to_email}\n"
             f"Reset URL: {reset_url}\n"
         )
-        return
+        return False
 
-    response = requests.post(
-        "https://api.resend.com/emails",
-        headers={
-            "Authorization": f"Bearer {resend_api_key}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "from": mail_from,
-            "to": [to_email],
-            "subject": subject,
-            "text": text_body,
-        },
-        timeout=15,
-    )
-    response.raise_for_status()
-    print(f"[RESEND SENT] Password reset email delivered to {to_email}")
+    try:
+        response = requests.post(
+            "https://api.resend.com/emails",
+            headers={
+                "Authorization": f"Bearer {resend_api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "from": mail_from,
+                "to": [to_email],
+                "subject": subject,
+                "text": text_body,
+            },
+            timeout=15,
+        )
+        if response.status_code in (200, 201):
+            print(f"[RESEND SENT] Password reset email delivered to {to_email}")
+            return True
+
+        print(f"[RESEND ERROR] Status {response.status_code}: {response.text}")
+        return False
+    except Exception as e:
+        print(f"[RESEND EXCEPTION] Failed to reach Resend API: {e}")
+        return False
 
 
 @auth_bp.route("/", methods=["POST"])
@@ -122,7 +132,7 @@ def login():
 
 @auth_bp.route("/forgot-password", methods=["POST"])
 def forgot_password():
-    """Generate a signed password reset token and email the reset link to the admin"""
+    """Generate a signed password reset token and email the reset link (with direct fallback)."""
     try:
         body = request.get_json(silent=True) or {}
         email = body.get("email", "").strip().lower()
@@ -136,6 +146,10 @@ def forgot_password():
         escaped = re.escape(email)
         admin_user = db.admin_users.find_one({"email": {"$regex": f"^{escaped}$", "$options": "i"}})
 
+        email_sent = False
+        reset_url = None
+        token = None
+
         if not admin_user:
             print(f"[FORGOT PASSWORD] No admin record found in db.admin_users for: {email}")
         elif admin_user.get("status") == "Inactive":
@@ -145,16 +159,28 @@ def forgot_password():
             token = _get_serializer().dumps(canonical_email, salt="admin-password-reset")
             frontend_url = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
             reset_url = f"{frontend_url}/admin/reset-password?token={token}"
-            _send_reset_email(canonical_email, reset_url)
+            email_sent = _send_reset_email(canonical_email, reset_url)
 
-        return jsonify({
+        payload = {
             "success": True,
-            "message": "If an admin account exists for that email, a password reset link has been sent."
-        }), 200
+            "email_sent": email_sent,
+            "message": (
+                "If an admin account exists for that email, a password reset link has been sent."
+                if email_sent
+                else "Reset link generated. Use the direct reset option below if no email arrives."
+            ),
+        }
+
+        # Provide direct reset details when email wasn't sent so the reset flow still completes
+        if token and not email_sent:
+            payload["reset_token"] = token
+            payload["reset_url"] = reset_url
+
+        return jsonify(payload), 200
 
     except Exception as e:
         print(f"[FORGOT PASSWORD ERROR] {e}")
-        return jsonify({"error": "Failed to send password reset email", "details": str(e)}), 500
+        return jsonify({"error": "Failed to process password reset request", "details": str(e)}), 500
 
 
 @auth_bp.route("/reset-password", methods=["POST"])
@@ -162,8 +188,8 @@ def reset_password():
     """Verify the signed reset token and update the admin's password hash in admin_users"""
     try:
         body = request.get_json(silent=True) or {}
-        token = body.get("token", "").strip()
-        new_password = body.get("password", "").strip()
+        token = (body.get("token") or body.get("reset_token") or "").strip()
+        new_password = (body.get("password") or body.get("new_password") or "").strip()
 
         if not token:
             return jsonify({"error": "Reset token is required"}), 400
@@ -185,7 +211,12 @@ def reset_password():
         password_hash = generate_password_hash(new_password)
         result = db.admin_users.update_one(
             {"email": {"$regex": f"^{escaped}$", "$options": "i"}},
-            {"$set": {"password_hash": password_hash}}
+            {
+                "$set": {
+                    "password_hash": password_hash,
+                    "updated_at": datetime.now(timezone.utc),
+                }
+            },
         )
 
         if result.matched_count == 0:
