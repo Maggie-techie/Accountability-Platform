@@ -29,18 +29,34 @@ const CATEGORIES = [
   },
 ];
 
-function getOagOpinionBadgeClass(opinion) {
+function getOagOpinionTier(opinion) {
   const val = String(opinion || '').trim().toLowerCase();
   if (val.includes('adverse') || val.includes('disclaimer') || val.includes('concerning')) {
-    return 'bg-rose-100 text-rose-800 border-rose-300';
+    return 'adverse';
   }
   if (val.includes('qualified') && !val.includes('unqualified')) {
-    return 'bg-amber-100 text-amber-800 border-amber-300';
+    return 'qualified';
   }
   if (val.includes('unqualified') || val.includes('clean')) {
-    return 'bg-emerald-100 text-emerald-800 border-emerald-300';
+    return 'unqualified';
   }
+  return 'default';
+}
+
+function getOagOpinionBadgeClass(opinion) {
+  const tier = getOagOpinionTier(opinion);
+  if (tier === 'adverse') return 'bg-rose-100 text-rose-800 border-rose-300';
+  if (tier === 'qualified') return 'bg-amber-100 text-amber-800 border-amber-300';
+  if (tier === 'unqualified') return 'bg-emerald-100 text-emerald-800 border-emerald-300';
   return 'bg-slate-100 text-slate-800 border-slate-300';
+}
+
+function getOagOpinionBarClass(opinion) {
+  const tier = getOagOpinionTier(opinion);
+  if (tier === 'adverse') return 'bg-rose-600';
+  if (tier === 'qualified') return 'bg-amber-500';
+  if (tier === 'unqualified') return 'bg-emerald-600';
+  return 'bg-slate-500';
 }
 
 function getScoreTier(score, slug = '', category = 'accountability') {
@@ -59,13 +75,6 @@ function getScoreBadgeClass(score, slug = '', category = 'accountability') {
   if (tier === 'high') return 'bg-emerald-100 text-emerald-800 border-emerald-300';
   if (tier === 'medium') return 'bg-amber-100 text-amber-800 border-amber-300';
   return 'bg-rose-100 text-rose-800 border-rose-300';
-}
-
-function getProgressBarFillClass(score, slug = '', category = 'accountability') {
-  const tier = getScoreTier(score, slug, category);
-  if (tier === 'high') return 'bg-emerald-600';
-  if (tier === 'medium') return 'bg-amber-500';
-  return 'bg-rose-600';
 }
 
 function computeYoYConsistency(allocationsObj, allocationRows) {
@@ -340,14 +349,12 @@ export default function Rankings() {
                         MP: <span className="font-medium text-slate-800">{item.mp_name}</span> ({item.party})
                       </p>
 
-                      {/* Distinct Podium Progress Bar */}
+                      {/* Podium Progress Bar Matched to OAG Opinion Color */}
                       <div className="mt-3">
                         <div className="w-full h-3 bg-slate-200/90 rounded-full overflow-hidden ring-1 ring-inset ring-slate-300">
                           <div
-                            className={`h-full rounded-full transition-all duration-300 ${getProgressBarFillClass(
-                              item.active_score,
-                              item.slug,
-                              category
+                            className={`h-full rounded-full transition-all duration-300 ${getOagOpinionBarClass(
+                              item.oag_opinion
                             )}`}
                             style={{ width: `${pct}%` }}
                           />
@@ -461,10 +468,8 @@ export default function Rankings() {
                           <div className="inline-flex items-center gap-3">
                             <div className="w-28 sm:w-32 bg-slate-200/90 rounded-full h-3 overflow-hidden ring-1 ring-inset ring-slate-300">
                               <div
-                                className={`h-full rounded-full transition-all duration-300 ${getProgressBarFillClass(
-                                  row.active_score,
-                                  row.slug,
-                                  category
+                                className={`h-full rounded-full transition-all duration-300 ${getOagOpinionBarClass(
+                                  row.oag_opinion
                                 )}`}
                                 style={{ width: `${pct}%` }}
                               />
