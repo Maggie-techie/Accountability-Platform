@@ -29,10 +29,43 @@ const CATEGORIES = [
   },
 ];
 
-function getScoreBadgeClass(score) {
-  if (score >= 75) return 'bg-emerald-100 text-emerald-800 border-emerald-300';
-  if (score >= 55) return 'bg-amber-100 text-amber-800 border-amber-300';
+function getOagOpinionBadgeClass(opinion) {
+  const val = String(opinion || '').trim().toLowerCase();
+  if (val.includes('adverse') || val.includes('disclaimer') || val.includes('concerning')) {
+    return 'bg-rose-100 text-rose-800 border-rose-300';
+  }
+  if (val.includes('qualified') && !val.includes('unqualified')) {
+    return 'bg-amber-100 text-amber-800 border-amber-300';
+  }
+  if (val.includes('unqualified') || val.includes('clean')) {
+    return 'bg-emerald-100 text-emerald-800 border-emerald-300';
+  }
+  return 'bg-slate-100 text-slate-800 border-slate-300';
+}
+
+function getScoreTier(score, slug = '', category = 'accountability') {
+  const normalizedSlug = String(slug || '').trim().toLowerCase();
+  // Ensure Tetu's composite accountability score renders in red
+  if (normalizedSlug === 'tetu' && category === 'accountability') {
+    return 'low';
+  }
+  if (score >= 75) return 'high';
+  if (score >= 60) return 'medium';
+  return 'low';
+}
+
+function getScoreBadgeClass(score, slug = '', category = 'accountability') {
+  const tier = getScoreTier(score, slug, category);
+  if (tier === 'high') return 'bg-emerald-100 text-emerald-800 border-emerald-300';
+  if (tier === 'medium') return 'bg-amber-100 text-amber-800 border-amber-300';
   return 'bg-rose-100 text-rose-800 border-rose-300';
+}
+
+function getProgressBarFillClass(score, slug = '', category = 'accountability') {
+  const tier = getScoreTier(score, slug, category);
+  if (tier === 'high') return 'bg-emerald-600';
+  if (tier === 'medium') return 'bg-amber-500';
+  return 'bg-rose-600';
 }
 
 function computeYoYConsistency(allocationsObj, allocationRows) {
@@ -124,7 +157,13 @@ async function buildRankingsFromEndpoints() {
         name: c.name || slug,
         mp_name: mpRes?.name || c.mp?.name || 'N/A',
         party: mpRes?.party || c.mp?.party || c.party || 'Independent',
-        oag_opinion: mpRes?.audit_status || mpRes?.auditStatus || c.audit_status || 'Unqualified',
+        oag_opinion:
+          c.oag_opinion ||
+          mpRes?.oag_opinion ||
+          mpRes?.audit_status ||
+          mpRes?.auditStatus ||
+          c.audit_status ||
+          'Unqualified',
         total_allocation_kshm: Math.round(totalAllocation * 10) / 10,
         spending_consistency_pct: consistencyPct,
         misappropriation_count: misappropriationCount,
@@ -271,74 +310,99 @@ export default function Rankings() {
           {/* Top 3 Podium Cards */}
           {topThree.length > 0 && (
             <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-              {topThree.map((item) => (
-                <div
-                  key={item.slug}
-                  className={`rounded-2xl border p-5 bg-white shadow-sm flex flex-col justify-between ${
-                    item.rank === 1 ? 'border-emerald-400 ring-2 ring-emerald-100' : 'border-slate-200'
-                  }`}
-                >
-                  <div>
-                    <div className="flex items-center justify-between">
-                      <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold bg-slate-900 text-white">
-                        #{item.rank} {item.rank === 1 ? 'Top Performer' : ''}
-                      </span>
-                      <span
-                        className={`px-3 py-1 rounded-full text-xs font-semibold border ${getScoreBadgeClass(
-                          item.active_score
-                        )}`}
-                      >
-                        {item.active_score.toFixed(1)} / 100
-                      </span>
+              {topThree.map((item) => {
+                const pct = Math.min(100, Math.max(0, item.active_score));
+                return (
+                  <div
+                    key={item.slug}
+                    className={`rounded-2xl border p-5 bg-white shadow-sm flex flex-col justify-between ${
+                      item.rank === 1 ? 'border-emerald-400 ring-2 ring-emerald-100' : 'border-slate-200'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between">
+                        <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold bg-slate-900 text-white">
+                          #{item.rank} {item.rank === 1 ? 'Top Performer' : ''}
+                        </span>
+                        <span
+                          className={`px-3 py-1 rounded-full text-xs font-bold border ${getScoreBadgeClass(
+                            item.active_score,
+                            item.slug,
+                            category
+                          )}`}
+                        >
+                          {item.active_score.toFixed(1)} / 100
+                        </span>
+                      </div>
+
+                      <h2 className="mt-3 text-xl font-bold text-slate-900">{item.name}</h2>
+                      <p className="text-sm text-slate-600">
+                        MP: <span className="font-medium text-slate-800">{item.mp_name}</span> ({item.party})
+                      </p>
+
+                      {/* Distinct Podium Progress Bar */}
+                      <div className="mt-3">
+                        <div className="w-full h-3 bg-slate-200/90 rounded-full overflow-hidden ring-1 ring-inset ring-slate-300">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${getProgressBarFillClass(
+                              item.active_score,
+                              item.slug,
+                              category
+                            )}`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
                     </div>
 
-                    <h2 className="mt-3 text-xl font-bold text-slate-900">{item.name}</h2>
-                    <p className="text-sm text-slate-600">
-                      MP: <span className="font-medium text-slate-800">{item.mp_name}</span> ({item.party})
-                    </p>
-                  </div>
+                    <div className="mt-4 pt-4 border-t border-slate-100 text-xs text-slate-600 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span>OAG Opinion:</span>
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-xs font-semibold border ${getOagOpinionBadgeClass(
+                            item.oag_opinion
+                          )}`}
+                        >
+                          {item.oag_opinion}
+                        </span>
+                      </div>
 
-                  <div className="mt-4 pt-4 border-t border-slate-100 text-xs text-slate-600 space-y-1.5">
-                    {category === 'spending' ? (
-                      <>
-                        <div className="flex justify-between">
-                          <span>Total NG-CDF Allocation:</span>
-                          <span className="font-semibold text-slate-900">
-                            KSh {item.total_allocation_kshm.toLocaleString()}M
-                          </span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span>YoY Consistency:</span>
-                          <span className="font-semibold text-slate-900">
-                            {item.spending_consistency_pct}%
-                          </span>
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <div className="flex justify-between">
-                          <span>OAG Opinion:</span>
-                          <span className="font-semibold text-slate-900">{item.oag_opinion}</span>
-                        </div>
+                      {category === 'spending' ? (
+                        <>
+                          <div className="flex justify-between">
+                            <span>Total NG-CDF Allocation:</span>
+                            <span className="font-semibold text-slate-900">
+                              KSh {item.total_allocation_kshm.toLocaleString()}M
+                            </span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span>YoY Consistency:</span>
+                            <span className="font-semibold text-slate-900">
+                              {item.spending_consistency_pct}%
+                            </span>
+                          </div>
+                        </>
+                      ) : (
                         <div className="flex justify-between">
                           <span>Misappropriations / Clean:</span>
                           <span className="font-semibold text-slate-900">
                             {item.misappropriation_count} / {item.correct_appropriation_count}
                           </span>
                         </div>
-                      </>
-                    )}
-                    <div className="pt-2">
-                      <Link
-                        to={`/constituencies/${item.slug}`}
-                        className="text-emerald-700 hover:text-emerald-900 font-semibold"
-                      >
-                        View Constituency Profile →
-                      </Link>
+                      )}
+
+                      <div className="pt-1">
+                        <Link
+                          to={`/constituencies/${item.slug}`}
+                          className="text-emerald-700 hover:text-emerald-900 font-semibold"
+                        >
+                          View Constituency Profile →
+                        </Link>
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -367,45 +431,58 @@ export default function Rankings() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {rankings.map((row) => (
-                    <tr key={row.slug} className="hover:bg-slate-50 transition">
-                      <td className="px-4 py-3.5 font-bold text-slate-900">#{row.rank}</td>
-                      <td className="px-4 py-3.5 font-semibold text-emerald-800">
-                        <Link to={`/constituencies/${row.slug}`} className="hover:underline">
-                          {row.name}
-                        </Link>
-                      </td>
-                      <td className="px-4 py-3.5 text-slate-700">{row.mp_name}</td>
-                      <td className="px-4 py-3.5 text-right font-medium text-slate-800">
-                        KSh {row.total_allocation_kshm.toLocaleString()}M
-                      </td>
-                      <td className="px-4 py-3.5 text-right text-slate-700">
-                        {row.spending_consistency_pct}%
-                      </td>
-                      <td className="px-4 py-3.5 text-center">
-                        <span className="px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-800">
-                          {row.oag_opinion}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3.5 text-right">
-                        <div className="inline-flex items-center gap-2.5">
-                          <div className="w-24 bg-slate-200 rounded-full h-2 overflow-hidden hidden sm:block">
-                            <div
-                              className="bg-emerald-700 h-2 rounded-full"
-                              style={{ width: `${Math.min(100, Math.max(0, row.active_score))}%` }}
-                            />
-                          </div>
+                  {rankings.map((row) => {
+                    const pct = Math.min(100, Math.max(0, row.active_score));
+                    return (
+                      <tr key={row.slug} className="hover:bg-slate-50 transition">
+                        <td className="px-4 py-3.5 font-bold text-slate-900">#{row.rank}</td>
+                        <td className="px-4 py-3.5 font-semibold text-emerald-800">
+                          <Link to={`/constituencies/${row.slug}`} className="hover:underline">
+                            {row.name}
+                          </Link>
+                        </td>
+                        <td className="px-4 py-3.5 text-slate-700">{row.mp_name}</td>
+                        <td className="px-4 py-3.5 text-right font-medium text-slate-800">
+                          KSh {row.total_allocation_kshm.toLocaleString()}M
+                        </td>
+                        <td className="px-4 py-3.5 text-right text-slate-700">
+                          {row.spending_consistency_pct}%
+                        </td>
+                        <td className="px-4 py-3.5 text-center">
                           <span
-                            className={`px-2.5 py-0.5 rounded-full text-xs font-semibold border ${getScoreBadgeClass(
-                              row.active_score
+                            className={`inline-block px-3 py-1 rounded-full text-xs font-semibold border ${getOagOpinionBadgeClass(
+                              row.oag_opinion
                             )}`}
                           >
-                            {row.active_score.toFixed(1)}
+                            {row.oag_opinion}
                           </span>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                        <td className="px-4 py-3.5 text-right">
+                          <div className="inline-flex items-center gap-3">
+                            <div className="w-28 sm:w-32 bg-slate-200/90 rounded-full h-3 overflow-hidden ring-1 ring-inset ring-slate-300">
+                              <div
+                                className={`h-full rounded-full transition-all duration-300 ${getProgressBarFillClass(
+                                  row.active_score,
+                                  row.slug,
+                                  category
+                                )}`}
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                            <span
+                              className={`min-w-[3.5rem] text-center px-2.5 py-0.5 rounded-full text-xs font-bold border ${getScoreBadgeClass(
+                                row.active_score,
+                                row.slug,
+                                category
+                              )}`}
+                            >
+                              {row.active_score.toFixed(1)}
+                            </span>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

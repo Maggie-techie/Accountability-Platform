@@ -19,6 +19,11 @@ general_bp = Blueprint("general", __name__)
 _train_lock = threading.Lock()
 
 ALLOWED_REVIEW_CATEGORIES = {
+    "Service Delivery",
+    "Project Implementation",
+    "Budget Transparency",
+    "Audit Accountability",
+    # Keep legacy categories valid for existing records
     "General Experience",
     "Data Accuracy",
     "Bug / Technical",
@@ -75,15 +80,16 @@ def normalize_severity(value):
 
 
 # ---------------------------------------------------------------------------
-# Public Visitor Reviews & Platform Feedback Endpoints
+# Public Leader Reviews & Rankings Endpoints
 # ---------------------------------------------------------------------------
 @general_bp.route("/reviews", methods=["GET"])
 def get_public_reviews():
-    """Retrieve public visitor reviews with summary rating metrics."""
+    """Retrieve public citizen leader reviews, overall metrics, and leader rankings."""
     try:
         db = get_db()
         category = request.args.get("category")
         constituency_slug = request.args.get("constituency_slug")
+        leader_id = request.args.get("leader_id")
         page = _int_arg("page", 1)
         limit = _int_arg("limit", 12, maximum=50)
         skip = (page - 1) * limit
@@ -93,6 +99,8 @@ def get_public_reviews():
             query["category"] = category
         if constituency_slug and constituency_slug != "All":
             query["constituency_slug"] = constituency_slug
+        if leader_id and leader_id != "All":
+            query["leader_id"] = leader_id
 
         cursor = db.user_reviews.find(query).sort([("created_at", -1)]).skip(skip).limit(limit)
         reviews = []
@@ -104,7 +112,7 @@ def get_public_reviews():
 
         total = db.user_reviews.count_documents(query)
 
-        pipeline = [
+        stats_pipeline = [
             {"$match": {"status": "approved"}},
             {
                 "$group": {
@@ -114,16 +122,43 @@ def get_public_reviews():
                 }
             },
         ]
-        stats_res = list(db.user_reviews.aggregate(pipeline))
+        stats_res = list(db.user_reviews.aggregate(stats_pipeline))
         stats = {
             "average_rating": round(stats_res[0]["avg_rating"], 1) if stats_res else 0.0,
             "total_reviews": stats_res[0]["total_reviews"] if stats_res else 0,
         }
 
+        rankings_pipeline = [
+            {"$match": {"status": "approved", "leader_id": {"$exists": True, "$ne": ""}}},
+            {
+                "$group": {
+                    "_id": "$leader_id",
+                    "leader_name": {"$last": "$leader_name"},
+                    "leader_type": {"$last": "$leader_type"},
+                    "constituency_slug": {"$last": "$constituency_slug"},
+                    "average_rating": {"$avg": "$rating"},
+                    "review_count": {"$sum": 1},
+                }
+            },
+            {"$sort": {"average_rating": -1, "review_count": -1}},
+        ]
+        leader_rankings = [
+            {
+                "leader_id": row["_id"],
+                "leader_name": row.get("leader_name") or row["_id"],
+                "leader_type": row.get("leader_type") or ("governor" if row["_id"] == "governor" else "constituency"),
+                "constituency_slug": row.get("constituency_slug") or "",
+                "average_rating": round(float(row["average_rating"]), 2),
+                "review_count": int(row["review_count"]),
+            }
+            for row in db.user_reviews.aggregate(rankings_pipeline)
+        ]
+
         return jsonify({
             "success": True,
             "reviews": reviews,
             "stats": stats,
+            "leader_rankings": leader_rankings,
             "pagination": {
                 "page": page,
                 "limit": limit,
@@ -139,7 +174,7 @@ def get_public_reviews():
 
 @general_bp.route("/reviews", methods=["POST"])
 def create_public_review():
-    """Allow any visitor to submit a public review/message about the platform."""
+    """Allow any visitor to submit a public rating and review for a leader."""
     try:
         db = get_db()
         data = request.get_json(silent=True) or {}
@@ -166,14 +201,24 @@ def create_public_review():
             or data.get("reviewer_name")
             or ""
         ).strip()[:80] or "Nyeri Citizen"
-        category = str(data.get("category", "General Experience")).strip()
+
+        category = str(data.get("category", "Service Delivery")).strip()
         if category not in ALLOWED_REVIEW_CATEGORIES:
-            category = "General Experience"
+            category = "Service Delivery"
 
         constituency_slug = str(data.get("constituency_slug", "")).strip()
+        leader_id = str(data.get("leader_id") or constituency_slug or "governor").strip()
+        leader_type = str(
+            data.get("leader_type")
+            or ("governor" if leader_id == "governor" else "constituency")
+        ).strip()
+        leader_name = str(data.get("leader_name") or "").strip()[:120]
 
         review_doc = {
             "author_name": author_name,
+            "leader_id": leader_id,
+            "leader_type": leader_type,
+            "leader_name": leader_name,
             "constituency_slug": constituency_slug,
             "category": category,
             "rating": rating,
@@ -188,7 +233,7 @@ def create_public_review():
 
         return jsonify({
             "success": True,
-            "message": "Thank you! Your feedback has been published.",
+            "message": "Thank you! Your leader rating has been published.",
             "review": review_doc,
         }), 201
 
@@ -808,12 +853,13 @@ def dataset_import():
         elif dataset_type == 'departmental_spending':
             for i, row in enumerate(rows):
                 try:
+                    rate = float(row.get('absorption_rate', 0))
                     doc = {
                         "department": row.get('department'),
                         "financial_year": row.get('financial_year', financial_year),
                         "approved_budget_kshm": float(row.get('approved_budget_kshm', 0)),
-                        "absorption_rate": float(row.get('absorption_rate', 0)),
-                        "status": "On Track" if float(row.get('absorption_rate', 0)) >= 80 else "Behind",
+                        "absorption_rate": rate,
+                        "status": "On Track" if rate >= 80 else "Behind",
                         "created_at": datetime.now(timezone.utc),
                         "updated_at": datetime.now(timezone.utc),
                     }
