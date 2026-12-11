@@ -133,8 +133,14 @@ audit_docs = []
 for idx, row in enumerate(sheet2.iter_rows(min_row=4, values_only=True), start=1):
     if not row[0]:
         continue
+    severity_text = str(row[3]).strip() if row[3] else ""
     adverse = str(row[4]).strip() if row[4] else ""
     rec = str(row[5]).strip() if row[5] else ""
+    is_misappropriation = (
+        "adverse" in severity_text.lower()
+        or "high" in severity_text.lower()
+    )
+
     audit_docs.append({
         "finding_id": f"NYERI-COUNTY-OAG-{str(idx).zfill(3)}",
         "county": COUNTY_NAME,
@@ -144,8 +150,8 @@ for idx, row in enumerate(sheet2.iter_rows(min_row=4, values_only=True), start=1
         "category": re.sub(r"\s+", " ", str(row[0])).strip(),
         "financial_year": re.sub(r"\s+", " ", str(row[1])).strip() if row[1] else "",
         "amount_flagged_kshm": parse_number(row[2], 0.0),
-        "severity": str(row[3]).strip() if row[3] else "",
-        "finding_type": "adverse_with_response" if (adverse and rec) else ("misappropriation" if adverse else "correct"),
+        "severity": severity_text,
+        "finding_type": "misappropriation" if is_misappropriation else "correct",
         "misappropriation_notes": adverse,
         "recommendation": rec,
         "created_at": now,
@@ -166,6 +172,8 @@ for row in sheet3.iter_rows(values_only=True):
         continue
     if cell0.upper().startswith("NYERI COUNTY") and "FY" in cell0.upper():
         current_fy, current_period = parse_banner(cell0)
+        continue
+    if current_period == "Q1":
         continue
     if cell0.startswith("Source:") or "Department" in cell0 or "TOTAL" in cell0.upper():
         continue

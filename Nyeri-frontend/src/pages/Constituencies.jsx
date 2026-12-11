@@ -10,6 +10,32 @@ function scoreCategory(score) {
   return { label: 'Needs Attention', tone: 'risk' }
 }
 
+function opinionTone(opinion) {
+  const normalized = String(opinion || '').replace('*', '').trim().toLowerCase()
+  if (normalized.includes('unqualified')) return 'good'
+  if (normalized.includes('adverse') || normalized.includes('disclaimer')) return 'risk'
+  return 'watch'
+}
+
+function resolveTotalAllocation(c) {
+  const direct =
+    c.total_allocation_kshm ??
+    c.totalAllocationKshm ??
+    c.total_allocation ??
+    c.allocation_kshm
+
+  if (direct !== undefined && direct !== null && direct !== '') {
+    const parsed = Number(direct)
+    if (Number.isFinite(parsed)) return parsed
+  }
+
+  const map = c.allocations_ksm || c.allocations || {}
+  return Object.values(map).reduce((sum, v) => {
+    const num = Number(v)
+    return sum + (Number.isFinite(num) ? num : 0)
+  }, 0)
+}
+
 export default function Constituencies() {
   const { data: constituenciesData, isLoading, error, refresh } = useSharedAsyncData(
     'all-constituency-scores',
@@ -61,7 +87,8 @@ export default function Constituencies() {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 min-w-0">
             {constituencies.map((c) => {
               const { tone } = scoreCategory(c.accountabilityScore ?? 0)
-              const totalAllocation = Object.values(c.allocations_ksm || {}).reduce((sum, v) => sum + (v || 0), 0)
+              const totalAllocation = resolveTotalAllocation(c)
+              const auditOpinion = c.auditStatus || c.audit_status || c.oag_opinion || 'Unknown'
               const mpName = c.mp?.name || c.mp || 'Unknown'
               const mpParty = c.mp?.party || 'Unknown'
               return (
@@ -72,14 +99,16 @@ export default function Constituencies() {
                       <Badge tone={tone} className="shrink-0">{c.accountabilityScore ?? '—'}</Badge>
                     </div>
                     <p className="text-sm text-ink-muted truncate">{mpName} &middot; {mpParty}</p>
-                    <div className="mt-4 pt-3 border-t border-line grid grid-cols-2 gap-3 text-sm">
+                    <div className="mt-4 pt-3 border-t border-line grid grid-cols-2 gap-3 text-sm items-center">
                       <div className="min-w-0">
                         <p className="text-ink-faint text-xs">Total Allocation</p>
                         <p className="font-medium text-ink truncate">KSh {totalAllocation.toFixed(1)}M</p>
                       </div>
                       <div className="min-w-0">
-                        <p className="text-ink-faint text-xs">Audit opinion</p>
-                        <p className="font-medium text-ink truncate">{c.auditStatus || c.audit_status || 'Unknown'}</p>
+                        <p className="text-ink-faint text-xs mb-0.5">Audit opinion</p>
+                        <Badge tone={opinionTone(auditOpinion)} className="truncate max-w-full">
+                          {auditOpinion}
+                        </Badge>
                       </div>
                     </div>
                   </Card>

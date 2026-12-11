@@ -28,12 +28,31 @@ const MP_AI_MODULES = [
   { key: 'citizen_actions', title: 'Recommended citizen actions' },
 ]
 
+function resolveConstituencyAllocation(constituency) {
+  if (!constituency) return 0
+  const direct =
+    constituency.total_allocation_kshm ??
+    constituency.totalAllocationKshm ??
+    constituency.total_allocation ??
+    constituency.allocation_kshm
+
+  if (direct !== undefined && direct !== null && direct !== '') {
+    const num = Number(direct)
+    if (Number.isFinite(num)) return num
+  }
+
+  const allocations = constituency.allocations_ksm || constituency.allocations || {}
+  return Object.values(allocations).reduce((sum, amount) => {
+    const num = Number(amount)
+    return sum + (Number.isFinite(num) ? num : 0)
+  }, 0)
+}
 
 function getTotalAllocationTrend(constituency) {
-  const allocations = constituency?.allocations_ksm || {}
+  const allocations = constituency?.allocations_ksm || constituency?.allocations || {}
   return Object.entries(allocations).map(([fy, amount]) => ({
     fy: fy.replace('FY', '').replace('_', '/'),
-    allocation: amount || 0,
+    allocation: Number(amount) || 0,
   }))
 }
 
@@ -85,12 +104,26 @@ export default function LeaderProfile() {
   )
 
   // Compute leader type and constituency from fetched data
+  const normalizedSlug = String(slug || '').toLowerCase()
+  const governorSlug = String(governorData?.slug || governorData?.name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+
   const isGovernor = Boolean(
     governorData &&
     slug &&
-    (slug === governorData._id || slug === governorData.id)
+    (
+      slug === governorData._id ||
+      slug === governorData.id ||
+      normalizedSlug === 'governor' ||
+      normalizedSlug === governorSlug
+    )
   )
-  const constituency = constituenciesData.find((c) => c.slug === slug || c._id === slug)
+  const constituency = isGovernor
+    ? null
+    : constituenciesData.find((c) => c.slug === slug || c._id === slug)
+  const totalAllocation = resolveConstituencyAllocation(constituency)
   const reviewConstituencySlug = isGovernor ? 'nyeri-county' : (constituency?.slug || slug || '')
 
   // Fetch public reviews for this leader
@@ -301,7 +334,6 @@ export default function LeaderProfile() {
   const photoKey = isGovernor ? 'governor' : constituency.slug
   const photo = LEADER_PHOTOS[photoKey]
 
-
   const findings = auditFindings
   const trend = !isGovernor ? getTotalAllocationTrend(constituency) : []
 
@@ -318,7 +350,7 @@ export default function LeaderProfile() {
       })).sort((a, b) => a.fy.localeCompare(b.fy))
     : []
 
-  console.log('DEBUG:', { slug, isGovernor, constituencySlug: constituency?.slug, photoKey })
+  console.log('DEBUG:', { slug, isGovernor, constituencySlug: constituency?.slug, photoKey, totalAllocation })
 
   return (
     <div className="max-w-content mx-auto px-4 sm:px-6 py-8">
@@ -328,22 +360,27 @@ export default function LeaderProfile() {
       <Card className="p-6 mb-6">
         <div className="flex flex-col md:flex-row gap-6 md:items-center md:justify-between">
           <div className="flex items-center gap-4">
-            <div className="h-20 w-20 rounded-full bg-forest-100 flex items-center justify-center text-forest-700 font-serif text-2xl font-semibold shrink-0">
+            <div className="h-20 w-20 rounded-full bg-forest-100 flex items-center justify-center text-forest-700 font-serif text-2xl font-semibold shrink-0 overflow-hidden">
               {photo ? (
                 <img
-                src={photo}
-                alt={name || 'Leader photo'}
-                className="h-full w-full object-cover"
-                onError={(e) => { e.currentTarget.style.display = 'none' }}
-              />
-            ) : (
-              name?.split(' ').slice(-1)[0]?.[0] || '?'
+                  src={photo}
+                  alt={name || 'Leader photo'}
+                  className="h-full w-full object-cover"
+                  onError={(e) => { e.currentTarget.style.display = 'none' }}
+                />
+              ) : (
+                name?.split(' ').slice(-1)[0]?.[0] || '?'
               )}
             </div>
             <div>
               <h1 className="text-2xl font-serif font-semibold text-ink">{name}</h1>
               <p className="text-ink-muted">{position} &middot; {party}</p>
               <p className="text-sm text-ink-faint">{place}</p>
+              {!isGovernor && constituency && (
+                <p className="text-sm text-ink-muted mt-1">
+                  Oversees NG-CDF allocation of KSh {totalAllocation.toFixed(1)}M for {constituency.name}.
+                </p>
+              )}
             </div>
           </div>
           <div className="flex items-center gap-6">
@@ -385,7 +422,7 @@ export default function LeaderProfile() {
                         </>
                       ) : (
                         <Line type="monotone" dataKey="allocation" stroke="#14532D" strokeWidth={2} dot={{ r: 3 }} />
-                      )}           
+                      )}
                     </LineChart>
                   </ResponsiveContainer>
                 </div>
@@ -409,61 +446,60 @@ export default function LeaderProfile() {
             </Card>
           </div>
         )}
-        
+
         {tab === 'Audit Findings' && (() => {
           const isSourcesRow = (f) => f.category?.trim().startsWith('Sources')
           const realFindings = findings.filter((f) => !isSourcesRow(f))
           const sourcesRow = findings.find(isSourcesRow)
 
           return (
-          <div className="space-y-4">
-            {realFindings.length === 0 && <p className="text-sm text-ink-muted">No audit findings recorded for this leader in the current dataset.</p>}
-            {realFindings.map((f) => (
-              <Card key={f._id} className="p-5">
-                {isGovernor ? (
-                  <>
-                    <div className="flex justify-between gap-3 mb-2">
-                      <p className="font-medium text-ink whitespace-pre-line">{f.category}</p>
-                      <Badge tone={f.finding_type?.toLowerCase() === 'misappropriation' ? 'risk' : 'good'}>
-                        {f.finding_type?.toLowerCase() === 'misappropriation' ? 'Misappropriation' : 'Correct appropriation'}
-                      </Badge>
-                    </div>
-                    <p className="text-sm text-ink-muted">{f.misappropriation_notes}</p>
-                    {f.recommendation && (
-                      <p className="text-sm text-ink-muted mt-2">{f.recommendation}</p>
-                    )}
-                    <p className="text-xs text-ink-faint mt-2">
-                      {[f.financial_year, f.severity, f.amount_flagged_kshm ? `Ksh ${f.amount_flagged_kshm}M flagged` : null]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </p>
-                  </>
-                ) : (
-                  <>
-                    <div className="flex justify-between gap-3 mb-2">
-                      <p className="font-medium text-ink">{f.id}</p>
-                      <Badge tone={f.finding_type?.toLowerCase() === 'misappropriation' ? 'risk' : 'good'}>
-                        {f.finding_type?.toLowerCase() === 'misappropriation' ? 'Misappropriation' : 'Correct appropriation'}
-                      </Badge>
-                    </div>
+            <div className="space-y-4">
+              {realFindings.length === 0 && <p className="text-sm text-ink-muted">No audit findings recorded for this leader in the current dataset.</p>}
+              {realFindings.map((f) => (
+                <Card key={f._id} className="p-5">
+                  {isGovernor ? (
+                    <>
+                      <div className="flex justify-between gap-3 mb-2">
+                        <p className="font-medium text-ink whitespace-pre-line">{f.category}</p>
+                        <Badge tone={f.finding_type?.toLowerCase() === 'misappropriation' ? 'risk' : 'good'}>
+                          {f.finding_type?.toLowerCase() === 'misappropriation' ? 'Misappropriation' : 'Correct appropriation'}
+                        </Badge>
+                      </div>
+                      <p className="text-sm text-ink-muted">{f.misappropriation_notes}</p>
+                      {f.recommendation && (
+                        <p className="text-sm text-ink-muted mt-2">{f.recommendation}</p>
+                      )}
+                      <p className="text-xs text-ink-faint mt-2">
+                        {[f.financial_year, f.severity, f.amount_flagged_kshm ? `Ksh ${f.amount_flagged_kshm}M flagged` : null]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <div className="flex justify-between gap-3 mb-2">
+                        <p className="font-medium text-ink">{f.id}</p>
+                        <Badge tone={f.finding_type?.toLowerCase() === 'misappropriation' ? 'risk' : 'good'}>
+                          {f.finding_type?.toLowerCase() === 'misappropriation' ? 'Misappropriation' : 'Correct appropriation'}
+                        </Badge>
+                      </div>
                       <p className="text-sm text-ink-muted">{f.finding || f.note}</p>
-                        {f.mp_name && (
+                      {f.mp_name && (
                         <p className="text-xs text-ink-faint mt-2">{f.mp_name}</p>
-                        )}
-                  </>
-                )}
-              </Card>
-            ))}
+                      )}
+                    </>
+                  )}
+                </Card>
+              ))}
 
-            {sourcesRow && (
-              <p className="text-xs text-ink-faint pt-2 border-t border-line whitespace-pre-line">
-                {sourcesRow.category}
-              </p>
-            )}
-          </div>
+              {sourcesRow && (
+                <p className="text-xs text-ink-faint pt-2 border-t border-line whitespace-pre-line">
+                  {sourcesRow.category}
+                </p>
+              )}
+            </div>
           )
-        })()} 
-
+        })()}
 
         {tab === 'AI Analysis' && (
           <div className="space-y-6">

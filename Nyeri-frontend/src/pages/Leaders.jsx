@@ -1,9 +1,8 @@
 import { useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { Card, Badge, Button } from '../components/ui'
+import { Card, Badge, Button, EmptyState } from '../components/ui'
 import { SearchBar, Select, FilterBar } from '../components/Filters'
 import { Breadcrumbs, Pagination, usePagination } from '../components/DataDisplay'
-import { EmptyState } from '../components/ui'
 import { LEADER_PHOTOS } from '../utils/leaderPhotos'
 import APIService from '../services/api'
 import { useSharedAsyncData, Skeleton, AsyncContent } from '../hooks/useAsyncData.jsx'
@@ -16,11 +15,30 @@ function scoreCategory(score) {
 
 function auditStatusTone(status) {
   if (!status) return 'default'
-  const s = status.toLowerCase()
-  if (s === 'unqualified' || s === 'unqualified*' || s === 'clean') return 'good'
+  const s = String(status).replace('*', '').trim().toLowerCase()
+  if (s === 'unqualified' || s === 'clean') return 'good'
   if (s === 'qualified' || s === 'concerning') return 'watch'
   if (s === 'adverse' || s === 'disclaimer') return 'risk'
   return 'default'
+}
+
+function resolveTotalAllocation(c) {
+  const direct =
+    c.total_allocation_kshm ??
+    c.totalAllocationKshm ??
+    c.total_allocation ??
+    c.allocation_kshm
+
+  if (direct !== undefined && direct !== null && direct !== '') {
+    const parsed = Number(direct)
+    if (Number.isFinite(parsed)) return parsed
+  }
+
+  const allocationMap = c.allocations_kshm || c.allocations_ksm || c.allocations || {}
+  return Object.values(allocationMap).reduce((sum, val) => {
+    const num = Number(val)
+    return sum + (Number.isFinite(num) ? num : 0)
+  }, 0)
 }
 
 function resolveLeaderPhoto(leader) {
@@ -75,12 +93,16 @@ export default function Leaders() {
     const leaders = []
 
     if (governorData) {
+      const countyLabel = governorData.county
+        ? (governorData.county.toLowerCase().includes('county') ? governorData.county : `${governorData.county} County`)
+        : 'Nyeri County'
+
       leaders.push({
-        id: governorData._id || governorData.id,
+        id: governorData._id || governorData.id || 'governor',
         name: governorData.name,
         position: 'Governor',
         party: governorData.party,
-        place: governorData.county,
+        place: countyLabel,
         score: governorScore,
         summary: governorData.summary,
         auditStatus: governorData.audit_status || governorData.auditStatus,
@@ -88,8 +110,7 @@ export default function Leaders() {
     }
 
     constituenciesData.forEach((c) => {
-      const allocation = c.allocations_ksm || {}
-      const totalAllocation = Object.values(allocation).reduce((sum, val) => sum + (val || 0), 0)
+      const totalAllocation = resolveTotalAllocation(c)
 
       leaders.push({
         id: c.slug,
@@ -99,7 +120,7 @@ export default function Leaders() {
         place: c.name,
         score: c.accountabilityScore,
         summary: `Oversees NG-CDF allocation of KSh ${totalAllocation.toFixed(1)}M for ${c.name}.`,
-        auditStatus: c.mp?.audit_status || c.mp?.auditStatus || c.auditStatus,
+        auditStatus: c.mp?.audit_status || c.mp?.auditStatus || c.auditStatus || c.audit_status || c.oag_opinion,
       })
     })
 
@@ -184,7 +205,7 @@ export default function Leaders() {
           <>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 mt-6">
               {pageItems.map((l) => {
-                const { tone } = scoreCategory(l.score)
+                const { tone } = scoreCategory(l.score ?? 0)
                 const photo = !failedPhotos[l.id] ? resolveLeaderPhoto(l) : null
                 const initial = (l.name || '?').trim().split(/\s+/).slice(-1)[0]?.[0] || '?'
 
@@ -216,7 +237,7 @@ export default function Leaders() {
 
                     <div className="flex flex-wrap items-center justify-between gap-2 mt-4 pt-3 border-t border-line">
                       <div className="flex flex-wrap items-center gap-2 min-w-0">
-                        <Badge tone={tone}>Score {l.score}</Badge>
+                        <Badge tone={tone}>Score {l.score ?? '—'}</Badge>
                         {l.auditStatus && (
                           <Badge tone={auditStatusTone(l.auditStatus)}>
                             {l.auditStatus}
