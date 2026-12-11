@@ -28,32 +28,54 @@ const MP_AI_MODULES = [
   { key: 'citizen_actions', title: 'Recommended citizen actions' },
 ]
 
-function resolveConstituencyAllocation(constituency) {
-  if (!constituency) return 0
-  const direct =
-    constituency.total_allocation_kshm ??
-    constituency.totalAllocationKshm ??
-    constituency.total_allocation ??
-    constituency.allocation_kshm
-
-  if (direct !== undefined && direct !== null && direct !== '') {
-    const num = Number(direct)
-    if (Number.isFinite(num)) return num
-  }
-
-  const allocations = constituency.allocations_ksm || constituency.allocations || {}
-  return Object.values(allocations).reduce((sum, amount) => {
-    const num = Number(amount)
-    return sum + (Number.isFinite(num) ? num : 0)
-  }, 0)
+function normalizeFyLabel(rawKey) {
+  return String(rawKey || '')
+    .replace(/^FY\s*/i, '')
+    .replace(/_/g, '/')
+    .trim()
 }
 
 function getTotalAllocationTrend(constituency) {
-  const allocations = constituency?.allocations_ksm || constituency?.allocations || {}
-  return Object.entries(allocations).map(([fy, amount]) => ({
-    fy: fy.replace('FY', '').replace('_', '/'),
-    allocation: Number(amount) || 0,
-  }))
+  if (!constituency) return []
+
+  const rawSource =
+    constituency.allocations_ksm ??
+    constituency.allocations_kshm ??
+    constituency.allocations ??
+    constituency.yearly_allocations
+
+  if (Array.isArray(rawSource)) {
+    return rawSource
+      .map((item) => {
+        const fy = normalizeFyLabel(item?.fy || item?.financial_year || item?.year || item?.label)
+        const val = Number(
+          item?.allocation ??
+          item?.allocation_kshm ??
+          item?.amount_kshm ??
+          item?.amount ??
+          item?.value
+        )
+        return fy && Number.isFinite(val) ? { fy, allocation: val } : null
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.fy.localeCompare(b.fy))
+  }
+
+  if (rawSource && typeof rawSource === 'object') {
+    return Object.entries(rawSource)
+      .filter(([key]) => !['total', 'total_kshm', 'total_ksm', 'sum'].includes(String(key).toLowerCase()))
+      .map(([fy, amount]) => {
+        const num = Number(amount)
+        return {
+          fy: normalizeFyLabel(fy),
+          allocation: Number.isFinite(num) ? num : 0,
+        }
+      })
+      .filter((pt) => pt.fy)
+      .sort((a, b) => a.fy.localeCompare(b.fy))
+  }
+
+  return []
 }
 
 // Turns a narrative_fields key like "risk_level" into "Risk level" for generic rendering.
@@ -120,10 +142,35 @@ export default function LeaderProfile() {
       normalizedSlug === governorSlug
     )
   )
-  const constituency = isGovernor
+  const baseConstituency = isGovernor
     ? null
     : constituenciesData.find((c) => c.slug === slug || c._id === slug)
-  const totalAllocation = resolveConstituencyAllocation(constituency)
+
+  const constituencySlugForDetail = !isGovernor ? (baseConstituency?.slug || slug) : null
+  const { data: constituencyDetailResponse } = useSharedAsyncData(
+    constituencySlugForDetail ? `constituency-detail-${constituencySlugForDetail}` : 'dummy-constituency-detail',
+    () => {
+      if (!constituencySlugForDetail || typeof APIService.getConstituency !== 'function') {
+        return Promise.resolve(null)
+      }
+      return APIService.getConstituency(constituencySlugForDetail).catch(() => null)
+    },
+    { cacheTime: 10 * 60 * 1000, immediate: Boolean(constituencySlugForDetail) }
+  )
+
+  const constituency = useMemo(() => {
+    if (!baseConstituency) return null
+    const detail = constituencyDetailResponse?.constituency || constituencyDetailResponse
+    if (!detail || typeof detail !== 'object') return baseConstituency
+    return {
+      ...baseConstituency,
+      ...detail,
+      allocations_ksm: detail.allocations_ksm ?? baseConstituency.allocations_ksm,
+      allocations_kshm: detail.allocations_kshm ?? baseConstituency.allocations_kshm,
+      allocations: detail.allocations ?? baseConstituency.allocations,
+    }
+  }, [baseConstituency, constituencyDetailResponse])
+
   const reviewConstituencySlug = isGovernor ? 'nyeri-county' : (constituency?.slug || slug || '')
 
   // Fetch public reviews for this leader
@@ -350,8 +397,6 @@ export default function LeaderProfile() {
       })).sort((a, b) => a.fy.localeCompare(b.fy))
     : []
 
-  console.log('DEBUG:', { slug, isGovernor, constituencySlug: constituency?.slug, photoKey, totalAllocation })
-
   return (
     <div className="max-w-content mx-auto px-4 sm:px-6 py-8">
       <Breadcrumbs items={[{ label: 'Leaders', to: '/leaders' }, { label: name }]} />
@@ -376,11 +421,6 @@ export default function LeaderProfile() {
               <h1 className="text-2xl font-serif font-semibold text-ink">{name}</h1>
               <p className="text-ink-muted">{position} &middot; {party}</p>
               <p className="text-sm text-ink-faint">{place}</p>
-              {!isGovernor && constituency && (
-                <p className="text-sm text-ink-muted mt-1">
-                  Oversees NG-CDF allocation of KSh {totalAllocation.toFixed(1)}M for {constituency.name}.
-                </p>
-              )}
             </div>
           </div>
           <div className="flex items-center gap-6">
@@ -409,22 +449,35 @@ export default function LeaderProfile() {
                   {isGovernor ? 'County financial performance' : 'NG-CDF allocation trend'}
                 </h3>
                 <div className="h-64">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <LineChart data={isGovernor ? revenueByYear : trend}>
-                      <CartesianGrid stroke="#E2E5E1" vertical={false} />
-                      <XAxis dataKey="fy" tick={{ fontSize: 12, fill: '#5B6560' }} axisLine={{ stroke: '#E2E5E1' }} tickLine={false} />
-                      <YAxis tick={{ fontSize: 12, fill: '#5B6560' }} axisLine={false} tickLine={false} />
-                      <RTooltip contentStyle={{ fontSize: 13, borderRadius: 6, borderColor: '#E2E5E1' }} />
-                      {isGovernor ? (
-                        <>
-                          <Line type="monotone" dataKey="Equitable Share" stroke="#14532D" strokeWidth={2} dot={{ r: 3 }} />
-                          <Line type="monotone" dataKey="Conditional Grants" stroke="#8A928C" strokeWidth={2} dot={{ r: 3 }} />
-                        </>
-                      ) : (
-                        <Line type="monotone" dataKey="allocation" stroke="#14532D" strokeWidth={2} dot={{ r: 3 }} />
-                      )}
-                    </LineChart>
-                  </ResponsiveContainer>
+                  {(!isGovernor && trend.length === 0) ? (
+                    <div className="h-full flex items-center justify-center text-sm text-ink-muted">
+                      No yearly NG-CDF allocation breakdown available for {constituency.name}.
+                    </div>
+                  ) : (
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={isGovernor ? revenueByYear : trend}>
+                        <CartesianGrid stroke="#E2E5E1" vertical={false} />
+                        <XAxis dataKey="fy" tick={{ fontSize: 12, fill: '#5B6560' }} axisLine={{ stroke: '#E2E5E1' }} tickLine={false} />
+                        <YAxis tick={{ fontSize: 12, fill: '#5B6560' }} axisLine={false} tickLine={false} />
+                        <RTooltip contentStyle={{ fontSize: 13, borderRadius: 6, borderColor: '#E2E5E1' }} />
+                        {isGovernor ? (
+                          <>
+                            <Line type="monotone" dataKey="Equitable Share" stroke="#14532D" strokeWidth={2} dot={{ r: 3 }} />
+                            <Line type="monotone" dataKey="Conditional Grants" stroke="#8A928C" strokeWidth={2} dot={{ r: 3 }} />
+                          </>
+                        ) : (
+                          <Line
+                            type="monotone"
+                            dataKey="allocation"
+                            stroke="#14532D"
+                            strokeWidth={2}
+                            dot={{ r: 4, fill: '#14532D' }}
+                            isAnimationActive={false}
+                          />
+                        )}
+                      </LineChart>
+                    </ResponsiveContainer>
+                  )}
                 </div>
               </Card>
               <Card className="p-6">
