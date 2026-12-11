@@ -7,6 +7,15 @@ class APIService {
     return API_BASE_URL;
   }
 
+  static _getAuthHeaders(extraHeaders = {}) {
+    const token = localStorage.getItem('authToken');
+    const headers = { ...extraHeaders };
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    return headers;
+  }
+
   // Authentication
   static async login(adminName, password) {
     const response = await fetch(`${this.baseURL}/auth/`, {
@@ -274,12 +283,10 @@ class APIService {
 
   // Helper method for authenticated requests
   static async _authenticatedFetch(path, options = {}) {
-    const token = localStorage.getItem('authToken');
-    const headers = {
+    const headers = this._getAuthHeaders({
       'Content-Type': 'application/json',
       ...options.headers
-    };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
+    });
 
     const response = await fetch(`${this.baseURL}${path}`, {
       ...options,
@@ -477,7 +484,7 @@ class APIService {
   }
 
   // =============================================================================
-  // Dataset Upload
+  // Dataset Upload & Nyeri (019) PDF Extraction
   // =============================================================================
   static async uploadDataset(file, datasetType) {
     const formData = new FormData();
@@ -486,6 +493,7 @@ class APIService {
 
     const response = await fetch(`${this.baseURL}/dataset/upload`, {
       method: 'POST',
+      headers: this._getAuthHeaders(),
       body: formData
     });
     return response.json();
@@ -498,6 +506,28 @@ class APIService {
 
     const response = await fetch(`${this.baseURL}/dataset/preview`, {
       method: 'POST',
+      headers: this._getAuthHeaders(),
+      body: formData
+    });
+    return response.json();
+  }
+
+  static async previewPdfDataset(file, datasetType, extra = {}) {
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('dataset_type', datasetType);
+    formData.append('county', extra.county || 'Nyeri');
+    formData.append('county_code', extra.county_code || '019');
+    if (extra.financial_year) {
+      formData.append('financial_year', extra.financial_year);
+    }
+    if (extra.report_type) {
+      formData.append('report_type', extra.report_type);
+    }
+
+    const response = await fetch(`${this.baseURL}/admin/pdfs/preview`, {
+      method: 'POST',
+      headers: this._getAuthHeaders(),
       body: formData
     });
     return response.json();
@@ -512,20 +542,30 @@ class APIService {
 
     const response = await fetch(`${this.baseURL}/dataset/validate`, {
       method: 'POST',
+      headers: this._getAuthHeaders(),
       body: formData
     });
     return response.json();
   }
 
-  static async importDataset(file, datasetType, county, financialYear) {
+  static async importDataset(file, datasetType, county, financialYear, extra = {}) {
     const formData = new FormData();
     formData.append('file', file);
     formData.append('dataset_type', datasetType);
     formData.append('county', county);
+    formData.append('county_code', extra.county_code || '019');
     formData.append('financial_year', financialYear);
 
-    const response = await fetch(`${this.baseURL}/dataset/import`, {
+    if (extra.job_id) {
+      formData.append('job_id', extra.job_id);
+    }
+
+    const isPdf = extra.source_type === 'pdf' || file?.name?.toLowerCase().endsWith('.pdf');
+    const endpoint = isPdf ? '/admin/pdfs/commit' : '/dataset/import';
+
+    const response = await fetch(`${this.baseURL}${endpoint}`, {
       method: 'POST',
+      headers: this._getAuthHeaders(),
       body: formData
     });
     return response.json();

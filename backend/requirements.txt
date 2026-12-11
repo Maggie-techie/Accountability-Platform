@@ -18,3 +18,4 @@ pydantic-settings
 pydantic-ai-slim[groq]
 reportlab
 gunicorn
+pypdf

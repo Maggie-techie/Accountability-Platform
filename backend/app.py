@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # api blueprints
-from api.general import general_bp
+from api.general import general_bp, admin_pdfs_bp
 from api.reports import reports_bp
 from api.auth import auth_bp
 from api.constituency import constituency_bp
@@ -92,6 +92,7 @@ def create_app() -> Flask:
     app.register_blueprint(constituency_bp, url_prefix="/api/constituency")
     app.register_blueprint(ai_bp, url_prefix="/api/ai")
     app.register_blueprint(general_bp, url_prefix="/api")
+    app.register_blueprint(admin_pdfs_bp, url_prefix="/api/admin")
     app.register_blueprint(reports_bp, url_prefix="/api/reports")
 
     # Initialize AI Engine auth and rate limiting

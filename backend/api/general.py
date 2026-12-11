@@ -2,11 +2,18 @@ from datetime import datetime, timezone
 from flask import Blueprint, request, jsonify
 from werkzeug.security import generate_password_hash
 from api.database.connection import get_db
-import gc
+import csv
+import io
 import logging
 import os
 import sys
 import threading
+import uuid
+
+try:
+    from pypdf import PdfReader
+except ImportError:
+    PdfReader = None
 
 # Add the ml_models directory to the path
 _ML_MODELS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "ml_models"))
@@ -14,9 +21,23 @@ if _ML_MODELS_DIR not in sys.path:
     sys.path.append(_ML_MODELS_DIR)
 
 general_bp = Blueprint("general", __name__)
+admin_pdfs_bp = Blueprint("admin_pdfs", __name__)
 
 # Prevents two training runs from overlapping (e.g. a double click)
 _train_lock = threading.Lock()
+
+NYERI_COUNTY_CODE = "019"
+NYERI_CONSTITUENCIES = {
+    "tetu",
+    "kieni",
+    "mathira",
+    "othaya",
+    "mukurweini",
+    "nyeri_town",
+}
+
+# Staging store for preview -> commit (keeps unconfirmed PDF extracts out of live collections)
+PDF_STAGING_JOBS = {}
 
 ALLOWED_REVIEW_CATEGORIES = {
     "Service Delivery",
@@ -54,9 +75,6 @@ def _read_gnn_status_lightweight():
         return {"model_available": False, "is_trained": False, "trained_at": None}
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 def _int_arg(name, default, minimum=1, maximum=None):
     """Parse an int query param without raising on bad input."""
     try:
@@ -77,6 +95,196 @@ def normalize_severity(value):
     if "medium" in text:
         return "Medium"
     return "Low"
+
+
+def _is_nyeri_page(text: str) -> bool:
+    """Filter pages early so only Nyeri (019) or its six constituencies are parsed."""
+    lowered = (text or "").lower()
+    if "nyeri" in lowered or NYERI_COUNTY_CODE in lowered:
+        return True
+    return any(slug.replace("_", " ") in lowered for slug in NYERI_CONSTITUENCIES)
+
+
+def _extract_nyeri_pdf_items(file_bytes: bytes, file_name: str, report_type: str, financial_year: str):
+    """Extract only Nyeri-relevant pages/items with source_ref audit metadata."""
+    if PdfReader is None:
+        return [], "pypdf is not installed; install pypdf to extract text from PDFs."
+
+    reader = PdfReader(io.BytesIO(file_bytes))
+    items = []
+
+    for page_num, page in enumerate(reader.pages, start=1):
+        text = page.extract_text() or ""
+        if not _is_nyeri_page(text):
+            continue
+
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        snippet = " | ".join(lines[:3])[:220] if lines else "Nyeri reference found"
+
+        items.append({
+            "label": snippet,
+            "county": "Nyeri",
+            "county_code": NYERI_COUNTY_CODE,
+            "financial_year": financial_year,
+            "source_ref": {
+                "file_name": file_name,
+                "page": page_num,
+                "report_type": report_type,
+                "financial_year": financial_year,
+                "county_code": NYERI_COUNTY_CODE,
+            },
+        })
+
+    return items, None
+
+
+def parse_csv_content(content):
+    """Parse CSV content into list of dicts."""
+    reader = csv.DictReader(io.StringIO(content))
+    return list(reader)
+
+
+# ---------------------------------------------------------------------------
+# Admin PDF Preview & Commit Endpoints (Scoped to Nyeri 019)
+# ---------------------------------------------------------------------------
+@admin_pdfs_bp.route("/pdfs/preview", methods=["POST"])
+def admin_pdf_preview():
+    try:
+        file = request.files.get("file")
+        if not file or not file.filename:
+            return jsonify({"success": False, "error": "No PDF file provided"}), 400
+
+        dataset_type = (request.form.get("dataset_type") or "constituencies").strip()
+        financial_year = (request.form.get("financial_year") or "").strip()
+        county_code = (request.form.get("county_code") or NYERI_COUNTY_CODE).strip()
+        report_type = (
+            request.form.get("report_type")
+            or ("OAG" if dataset_type == "audit_findings" else "CBIRR")
+        ).strip()
+
+        if county_code != NYERI_COUNTY_CODE:
+            return jsonify({
+                "success": False,
+                "error": f"Only Nyeri County ({NYERI_COUNTY_CODE}) is allowed.",
+            }), 400
+
+        items, warning = _extract_nyeri_pdf_items(
+            file_bytes=file.read(),
+            file_name=file.filename,
+            report_type=report_type,
+            financial_year=financial_year,
+        )
+
+        job_id = str(uuid.uuid4())
+        PDF_STAGING_JOBS[job_id] = {
+            "file_name": file.filename,
+            "dataset_type": dataset_type,
+            "county": "Nyeri",
+            "county_code": NYERI_COUNTY_CODE,
+            "financial_year": financial_year,
+            "report_type": report_type,
+            "items": items,
+            "created_at": datetime.now(timezone.utc),
+        }
+
+        preview_table = [["Page", "Report", "Nyeri Extract"]] + [
+            [
+                row["source_ref"]["page"],
+                row["source_ref"]["report_type"],
+                row["label"][:95],
+            ]
+            for row in items[:5]
+        ]
+
+        return jsonify({
+            "success": True,
+            "job_id": job_id,
+            "items": items,
+            "preview": preview_table if len(preview_table) > 1 else None,
+            "warning": warning,
+        }), 200
+
+    except Exception as e:
+        logging.exception("Error previewing Nyeri PDF")
+        return jsonify({"success": False, "error": "Failed to preview PDF", "details": str(e)}), 500
+
+
+@admin_pdfs_bp.route("/pdfs/commit", methods=["POST"])
+def admin_pdf_commit():
+    try:
+        file = request.files.get("file")
+        dataset_type = (request.form.get("dataset_type") or "constituencies").strip()
+        county = (request.form.get("county") or "Nyeri").strip()
+        county_code = (request.form.get("county_code") or NYERI_COUNTY_CODE).strip()
+        financial_year = (request.form.get("financial_year") or "").strip()
+        job_id = (request.form.get("job_id") or "").strip()
+
+        if county_code != NYERI_COUNTY_CODE or county.lower() != "nyeri":
+            return jsonify({
+                "success": False,
+                "error": f"Rejected: records must belong to Nyeri County ({NYERI_COUNTY_CODE}).",
+            }), 400
+
+        report_type = "OAG" if dataset_type == "audit_findings" else "CBIRR"
+        file_name = file.filename if file and file.filename else "nyeri_report.pdf"
+        items = []
+
+        if job_id and job_id in PDF_STAGING_JOBS:
+            staged = PDF_STAGING_JOBS[job_id]
+            items = staged.get("items", [])
+            file_name = staged.get("file_name", file_name)
+            report_type = staged.get("report_type", report_type)
+        elif file and file.filename:
+            items, _ = _extract_nyeri_pdf_items(
+                file_bytes=file.read(),
+                file_name=file_name,
+                report_type=report_type,
+                financial_year=financial_year,
+            )
+
+        db = get_db()
+        collection_map = {
+            "constituencies": db.county_finances,
+            "allocations": db.allocations,
+            "audit_findings": db.county_audit_findings,
+            "departmental_spending": db.department_absorption,
+        }
+        target_col = collection_map.get(dataset_type, db.county_finances)
+
+        imported_count = 0
+        now = datetime.now(timezone.utc)
+        for item in items:
+            doc = {
+                "county": "Nyeri",
+                "county_code": NYERI_COUNTY_CODE,
+                "financial_year": financial_year,
+                "dataset_type": dataset_type,
+                "summary": item.get("label", ""),
+                "source_ref": item.get("source_ref") or {
+                    "file_name": file_name,
+                    "page": None,
+                    "report_type": report_type,
+                    "financial_year": financial_year,
+                    "county_code": NYERI_COUNTY_CODE,
+                },
+                "created_at": now,
+                "updated_at": now,
+            }
+            target_col.insert_one(doc)
+            imported_count += 1
+
+        PDF_STAGING_JOBS.pop(job_id, None)
+
+        return jsonify({
+            "success": True,
+            "recordsImported": imported_count,
+            "county_code": NYERI_COUNTY_CODE,
+            "dataset_type": dataset_type,
+        }), 200
+
+    except Exception as e:
+        logging.exception("Error committing Nyeri PDF")
+        return jsonify({"success": False, "error": "Failed to commit PDF", "details": str(e)}), 500
 
 
 # ---------------------------------------------------------------------------
@@ -247,9 +455,7 @@ def create_public_review():
 # ---------------------------------------------------------------------------
 @general_bp.route("/findings", methods=["GET"])
 def get_unified_findings():
-    """
-    Get all audit findings for both Governor and MP leaders in a unified format.
-    """
+    """Get all audit findings for both Governor and MP leaders in a unified format."""
     try:
         db = get_db()
 
@@ -408,9 +614,33 @@ def admin_summary():
     try:
         db = get_db()
 
-        total_constituencies = db.constituencies.count_documents({})
-        total_governors = db.county_leaders.count_documents({})
-        total_mps = db.mps.count_documents({})
+        nyeri_constituency_slugs = [
+            c.get("slug")
+            for c in db.constituencies.find(
+                {"slug": {"$in": list(NYERI_CONSTITUENCIES)}},
+                {"slug": 1},
+            )
+            if c.get("slug")
+        ]
+        total_constituencies = len(set(nyeri_constituency_slugs)) or db.constituencies.count_documents({})
+
+        governor_names = [
+            g.get("name")
+            for g in db.county_leaders.find({}, {"name": 1})
+            if g.get("name")
+        ]
+        total_governors = len(set(governor_names)) or db.county_leaders.count_documents({})
+
+        mp_slugs = [
+            m.get("constituency_slug")
+            for m in db.mps.find(
+                {"constituency_slug": {"$in": list(NYERI_CONSTITUENCIES)}},
+                {"constituency_slug": 1},
+            )
+            if m.get("constituency_slug")
+        ]
+        total_mps = len(set(mp_slugs))
+
         total_allocations = db.allocations.count_documents({})
         total_audit_findings = (
             db.audit_findings.count_documents({})
@@ -466,9 +696,7 @@ def admin_summary():
 
 @general_bp.route("/anomalies", methods=["GET"])
 def get_anomalies():
-    """
-    Get detected anomalies from audit data.
-    """
+    """Get detected anomalies from audit data."""
     try:
         db = get_db()
 
@@ -646,14 +874,6 @@ def delete_admin_user(email):
 # ---------------------------------------------------------------------------
 # Dataset Upload Endpoints
 # ---------------------------------------------------------------------------
-def parse_csv_content(content):
-    """Parse CSV content into list of dicts."""
-    import csv
-    import io
-    reader = csv.DictReader(io.StringIO(content))
-    return list(reader)
-
-
 @general_bp.route("/dataset/upload", methods=["POST"])
 def dataset_upload():
     """Upload a dataset file."""
@@ -822,7 +1042,9 @@ def dataset_import():
                     doc = {
                         "constituency_slug": row.get('constituency_slug'),
                         "financial_year": row.get('financial_year', financial_year),
-                        "amount_kshm": float(row.get('amount_kshm', 0)),
+                        "amount_kshm": float(row.get('amount_kshm') or 0),
+                        "county": row.get('county', county or 'Nyeri'),
+                        "county_code": NYERI_COUNTY_CODE,
                         "created_at": datetime.now(timezone.utc),
                         "updated_at": datetime.now(timezone.utc),
                     }
@@ -836,12 +1058,11 @@ def dataset_import():
                 try:
                     doc = {
                         "constituency_slug": row.get('constituency_slug'),
-                        "financial_year": row.get('financial_year', financial_year),
+                        "fy_reviewed": row.get('financial_year', financial_year),
                         "finding_type": row.get('finding_type'),
                         "note": row.get('note', ''),
-                        "amount_at_risk": row.get('amount_at_risk', ''),
-                        "fy_reviewed": row.get('financial_year', financial_year),
-                        "county": county,
+                        "county": row.get('county', county or 'Nyeri'),
+                        "county_code": NYERI_COUNTY_CODE,
                         "created_at": datetime.now(timezone.utc),
                         "updated_at": datetime.now(timezone.utc),
                     }
@@ -853,13 +1074,13 @@ def dataset_import():
         elif dataset_type == 'departmental_spending':
             for i, row in enumerate(rows):
                 try:
-                    rate = float(row.get('absorption_rate', 0))
                     doc = {
                         "department": row.get('department'),
                         "financial_year": row.get('financial_year', financial_year),
-                        "approved_budget_kshm": float(row.get('approved_budget_kshm', 0)),
-                        "absorption_rate": rate,
-                        "status": "On Track" if rate >= 80 else "Behind",
+                        "approved_budget_kshm": float(row.get('approved_budget_kshm') or 0),
+                        "absorption_rate": float(row.get('absorption_rate') or 0),
+                        "county": row.get('county', county or 'Nyeri'),
+                        "county_code": NYERI_COUNTY_CODE,
                         "created_at": datetime.now(timezone.utc),
                         "updated_at": datetime.now(timezone.utc),
                     }
@@ -870,199 +1091,10 @@ def dataset_import():
 
         return jsonify({
             "success": True,
-            "message": f"Import completed. {imported_count} records imported.",
-            "data": {
-                "records_imported": imported_count,
-                "errors": errors,
-            },
+            "recordsImported": imported_count,
+            "errors": errors,
         }), 200
 
     except Exception as e:
         logging.exception("Error importing dataset")
         return jsonify({"error": "Failed to import file", "details": str(e)}), 500
-
-
-# ---------------------------------------------------------------------------
-# GNN-based Anomaly Detection Endpoints
-# ---------------------------------------------------------------------------
-@general_bp.route("/anomalies/gnn/train", methods=["POST"])
-def train_gnn_anomaly_model():
-    """Train the GNN-based anomaly detection model (lazy-loads PyTorch only here)."""
-    if not _train_lock.acquire(blocking=False):
-        return jsonify({"error": "Training is already in progress"}), 409
-
-    detector = None
-    try:
-        detector, err = _load_gnn_detector()
-        if detector is None:
-            return jsonify({"error": f"GNN anomaly detection is not available: {err or 'Required dependencies are missing.'}"}), 503
-
-        db = get_db()
-        result = detector.train(db)
-
-        if result["status"] == "success":
-            return jsonify({
-                "success": True,
-                "message": "GNN anomaly detection model trained successfully",
-                "data": result,
-            }), 200
-
-        return jsonify({"error": "Failed to train GNN model", "details": result}), 500
-
-    except Exception as e:
-        logging.exception("Error in GNN model training")
-        return jsonify({"error": "Internal server error", "details": str(e)}), 500
-    finally:
-        del detector
-        gc.collect()
-        _train_lock.release()
-
-
-@general_bp.route("/anomalies/gnn/detect", methods=["GET"])
-def detect_gnn_anomalies():
-    """Detect anomalies using the trained GNN model and save to database."""
-    detector = None
-    try:
-        detector, err = _load_gnn_detector()
-        if detector is None:
-            return jsonify({"error": f"GNN anomaly detection is not available: {err or 'Required dependencies are missing.'}"}), 503
-
-        db = get_db()
-        result = detector.detect_anomalies(db)
-
-        if result["status"] != "success":
-            return jsonify({"error": "Failed to detect anomalies with GNN model", "details": result}), 500
-
-        anomalies_to_save = []
-        for anomaly in result.get("anomalies", []):
-            doc = {
-                "detection_timestamp": result.get("timestamp"),
-                "model_version": f"GVAE-{detector.embedding_dim}d-{detector.epochs}ep",
-                "total_nodes_analyzed": result.get("total_nodes_analyzed"),
-                "anomaly_rate": result.get("anomaly_rate"),
-                **anomaly,
-            }
-            anomalies_to_save.append(doc)
-
-        if anomalies_to_save:
-            db.gnn_anomalies.delete_many({})
-            db.gnn_anomalies.insert_many(anomalies_to_save)
-            db.gnn_anomalies.create_index([("metadata.constituency_slug", 1)])
-
-        return jsonify({
-            "success": True,
-            "message": f"GNN anomaly detection completed. {len(anomalies_to_save)} anomalies saved to database.",
-            "data": result,
-        }), 200
-
-    except Exception as e:
-        logging.exception("Error in GNN anomaly detection")
-        return jsonify({"error": "Internal server error", "details": str(e)}), 500
-    finally:
-        del detector
-        gc.collect()
-
-
-@general_bp.route("/anomalies/gnn/status", methods=["GET"])
-def gnn_model_status():
-    """
-    Lightweight status of the GNN model. Reads saved JSON metadata so checking
-    status never loads PyTorch into memory.
-    """
-    try:
-        status_data = _read_gnn_status_lightweight()
-        return jsonify({
-            "success": True,
-            "data": status_data,
-        }), 200
-
-    except Exception as e:
-        logging.exception("Error getting GNN model status")
-        return jsonify({"error": "Internal server error", "details": str(e)}), 500
-
-
-# ---------------------------------------------------------------------------
-# Comparison helpers
-# ---------------------------------------------------------------------------
-def get_governor_data(db, governor_name):
-    """Get governor data for comparison."""
-    profile = db.county_leaders.find_one({"governor": governor_name}, {"_id": 0})
-    if not profile:
-        return None
-
-    finances = list(db.county_finances.find({"governor": governor_name}))
-    total_revenue = sum(f.get("amount_kshb", 0) for f in finances)
-
-    audit_count = db.county_audit_findings.count_documents({"governor": governor_name})
-
-    depts = list(db.department_absorption.find({}))
-    avg_absorption = sum(d.get("absorption_rate", 0) for d in depts) / len(depts) if depts else 0
-
-    return {
-        "name": profile.get("name") or profile.get("governor", ""),
-        "total_revenue": total_revenue,
-        "audit_count": audit_count,
-        "avg_absorption": avg_absorption,
-        "role": profile.get("role", ""),
-        "tenure": profile.get("tenure", ""),
-        "party": profile.get("party", ""),
-        "county": profile.get("county", ""),
-        "county_code": profile.get("county_code", ""),
-    }
-
-
-def get_constituency_data(db, constituency_slug):
-    """Get constituency data for comparison."""
-    constituency = db.constituencies.find_one({"slug": constituency_slug}, {"_id": 0})
-    if not constituency:
-        return None
-
-    allocations = list(db.allocations.find({"constituency_slug": constituency_slug}))
-    total_allocations = sum(a.get("amount_kshm", 0) for a in allocations)
-
-    audit_count = db.audit_findings.count_documents({"constituency_slug": constituency_slug})
-
-    mp = db.mps.find_one({"constituency_slug": constituency_slug}, {"_id": 0})
-
-    return {
-        "name": constituency.get("name", ""),
-        "total_allocations": total_allocations,
-        "audit_count": audit_count,
-        "mp_name": (mp.get("name") or mp.get("mp_name", "")) if mp else "",
-        "mp_party": mp.get("party", "") if mp else "",
-        "mp_tenure": mp.get("tenure", "") if mp else "",
-        "oag_opinion": constituency.get("oag_opinion", ""),
-        "audit_status": constituency.get("audit_status", ""),
-        "county": constituency.get("county", ""),
-        "county_code": constituency.get("county_code", ""),
-    }
-
-
-def calculate_leader_metrics(db, leader_data, leader_type, metrics):
-    """Calculate 0-100 metrics for a leader based on their data."""
-    metrics_dict = {}
-
-    if "audit" in metrics:
-        metrics_dict["audit"] = max(0, 100 - leader_data.get("audit_count", 0) * 10)
-
-    if leader_type == "governor":
-        if "financial" in metrics:
-            metrics_dict["financial"] = min(leader_data.get("total_revenue", 0) / 10.0 * 100, 100)
-
-        if "performance" in metrics:
-            metrics_dict["performance"] = min(leader_data.get("avg_absorption", 0), 100)
-
-    else:
-        if "financial" in metrics:
-            metrics_dict["financial"] = min(leader_data.get("total_allocations", 0) / 500.0 * 100, 100)
-
-        if "performance" in metrics:
-            opinion_scores = {"Unqualified": 90, "Unqualified*": 85, "Qualified": 60, "Adverse": 30}
-            opinion_score = opinion_scores.get(leader_data.get("oag_opinion", ""), 50)
-
-            status_scores = {"Clean": 20, "Concerning": 0, "Unknown": 0}
-            status_score = status_scores.get(leader_data.get("audit_status", ""), 0)
-
-            metrics_dict["performance"] = min(opinion_score + status_score, 100)
-
-    return metrics_dict
