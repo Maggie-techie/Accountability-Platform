@@ -1,5 +1,5 @@
 import { useParams, Link } from 'react-router-dom'
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useMemo, useCallback } from 'react'
 import { LineChart, Line, XAxis, YAxis, Tooltip as RTooltip, ResponsiveContainer, CartesianGrid } from 'recharts'
 import { FileDown } from 'lucide-react'
 import { Card, Badge, Button, Toast } from '../components/ui'
@@ -7,6 +7,19 @@ import { Breadcrumbs } from '../components/DataDisplay'
 import { AIDisclaimer } from '../components/Insights'
 import APIService from '../services/api'
 import { useSharedAsyncData } from '../hooks/useAsyncData.jsx'
+
+function normalizeKey(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '')
+}
+
+function normalizeFy(rawFy) {
+  return String(rawFy || '')
+    .replace(/^FY\s*/i, '')
+    .replace(/_/g, '/')
+    .trim()
+}
 
 export default function ConstituencyProfile() {
   const { slug } = useParams()
@@ -60,62 +73,77 @@ export default function ConstituencyProfile() {
   )
   const anomaliesData = (anomaliesResponse?.success && anomaliesResponse.data?.narrative_fields?.anomalies) || []
 
-  // Process allocations data for chart
-  const [allocationTrend, setAllocationTrend] = useState([])
+  // Build normalized NG-CDF trend series for this constituency
+  const chartData = useMemo(() => {
+    const targetKeys = new Set(
+      [slug, constituency?.slug, constituency?.name]
+        .map(normalizeKey)
+        .filter(Boolean)
+    )
 
-  // Helper to convert slug to proper constituency name for chart keys
-  const slugToChartKey = (slug) => {
-    const map = {
-      'kieni': 'Kieni',
-      'mathira': 'Mathira',
-      'othaya': 'Othaya',
-      'tetu': 'Tetu',
-      'mukurweini': 'Mukurwe-ini',
-      'nyeri_town': 'Nyeri Town',
-    }
-    return map[slug] || slug
-  }
+    const rawList = Array.isArray(allocationsResponse)
+      ? allocationsResponse
+      : (allocationsResponse?.allocations || [])
 
-  useEffect(() => {
-    if (allocationsResponse && allocationsResponse.allocations) {
-      // Group allocations by fiscal year and constituency
-      const allocationsByYear = {}
+    const byYear = {}
 
-      allocationsResponse.allocations.forEach(alloc => {
-        const fy = alloc.fy_key || alloc.financial_year || 'Unknown'
-        if (!allocationsByYear[fy]) {
-          allocationsByYear[fy] = { fy }
+    rawList.forEach((alloc) => {
+      const fy = normalizeFy(alloc.fy_key || alloc.financial_year || alloc.fy)
+      if (!fy || fy === 'Unknown') return
+
+      const identifier =
+        alloc.constituency_slug ||
+        alloc.slug ||
+        alloc.constituency_name ||
+        alloc.name ||
+        alloc.entity?.name ||
+        ''
+
+      // If endpoint returns all constituencies, keep only the active constituency
+      if (identifier && targetKeys.size > 0 && !targetKeys.has(normalizeKey(identifier))) {
+        return
+      }
+
+      const amount = Number(
+        alloc.amount_kshm ??
+        alloc.amount_ksm ??
+        alloc.allocation_kshm ??
+        alloc.allocated_amount ??
+        alloc.amount ??
+        0
+      )
+
+      if (Number.isFinite(amount)) {
+        byYear[fy] = { fy, allocation: amount }
+      }
+    })
+
+    // Fallback to embedded yearly map on the constituency document if allocations endpoint returned nothing
+    if (Object.keys(byYear).length === 0 && constituency) {
+      const embedded =
+        constituency.allocations_ksm ||
+        constituency.allocations_kshm ||
+        constituency.allocations ||
+        {}
+
+      Object.entries(embedded).forEach(([rawFy, rawVal]) => {
+        if (['total', 'total_kshm', 'total_ksm', 'sum'].includes(String(rawFy).toLowerCase())) {
+          return
         }
-
-        const constituencyIdentifier = alloc.constituency_slug ||
-                                     alloc.name ||
-                                     (alloc.entity && alloc.entity.name) ||
-                                     'unknown'
-
-        const amount = alloc.amount_kshm || alloc.amount || alloc.allocated_amount || 0
-
-        if (constituencyIdentifier && constituencyIdentifier !== 'unknown') {
-          const chartKey = slugToChartKey(constituencyIdentifier)
-          allocationsByYear[fy][chartKey] = amount
+        const fy = normalizeFy(rawFy)
+        const amount = Number(rawVal)
+        if (fy && Number.isFinite(amount)) {
+          byYear[fy] = { fy, allocation: amount }
         }
       })
-
-      const trendArray = Object.keys(allocationsByYear)
-        .map(fy => ({
-          fy,
-          ...allocationsByYear[fy]
-        }))
-        .sort((a, b) => {
-          const yearA = parseInt(a.fy.split('/')[0])
-          const yearB = parseInt(b.fy.split('/')[0])
-          return yearA - yearB
-        })
-
-      setAllocationTrend(trendArray)
-    } else {
-      setAllocationTrend([])
     }
-  }, [allocationsResponse])
+
+    return Object.values(byYear).sort((a, b) => {
+      const yearA = parseInt(a.fy.split('/')[0], 10) || 0
+      const yearB = parseInt(b.fy.split('/')[0], 10) || 0
+      return yearA - yearB
+    })
+  }, [allocationsResponse, constituency, slug])
 
   const loading = constLoading || allocLoading || auditLoading || scoreLoading || anomaliesLoading
   const error = constError
@@ -175,19 +203,11 @@ export default function ConstituencyProfile() {
     )
   }
 
-  // Use the allocationTrend state (populated from API response in fetchData)
-
-  // Determine the constituency key for chart data (matches allocationTrend format)
-  const constituencyChartKey = constituency.name === 'Mukurwe-ini' ? 'Mukurwe-ini' : constituency.name
-
-  const chartData = allocationTrend
-
-  // Filter findings and anomalies for this constituency (though they should already be filtered by backend)
   const findings = auditFindings
 
   const constAnomalies = anomaliesData.filter((a) =>
-    a.entity?.toLowerCase().includes(constituency.name?.toLowerCase() || '') ||
-    constituency.name?.toLowerCase().includes(a.entity?.toLowerCase() || '') ||
+    normalizeKey(a.entity).includes(normalizeKey(constituency.name)) ||
+    normalizeKey(constituency.name).includes(normalizeKey(a.entity)) ||
     a.entityType === 'Constituency' ||
     a.entityType === 'constituency'
   )
@@ -215,17 +235,32 @@ export default function ConstituencyProfile() {
           <Card className="p-6">
             <h3 className="font-serif font-semibold text-lg mb-4">NG-CDF allocation by year</h3>
             <div className="h-64">
-              <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={chartData}>
-                  <CartesianGrid stroke="#E2E5E1" vertical={false} />
-                  <XAxis dataKey="fy" tick={{ fontSize: 12, fill: '#5B6560' }} axisLine={{ stroke: '#E2E5E1' }} tickLine={false} />
-                  <YAxis tick={{ fontSize: 12, fill: '#5B6560' }} axisLine={false} tickLine={false} />
-                  <RTooltip contentStyle={{ fontSize: 13, borderRadius: 6, borderColor: '#E2E5E1' }} />
-                  {/* We need to determine what the line should represent - for now using a placeholder */}
-                  {/* In reality, we'd need to know which constituency this is for the line data */}
-                  <Line type="monotone" dataKey={constituencyChartKey} stroke="#14532D" strokeWidth={2} dot={{ r: 3 }} />
-                </LineChart>
-              </ResponsiveContainer>
+              {chartData.length === 0 ? (
+                <div className="h-full flex items-center justify-center text-sm text-ink-muted">
+                  No yearly NG-CDF allocation data available for {constituency.name}.
+                </div>
+              ) : (
+                <ResponsiveContainer width="100%" height="100%">
+                  <LineChart data={chartData}>
+                    <CartesianGrid stroke="#E2E5E1" vertical={false} />
+                    <XAxis dataKey="fy" tick={{ fontSize: 12, fill: '#5B6560' }} axisLine={{ stroke: '#E2E5E1' }} tickLine={false} />
+                    <YAxis tick={{ fontSize: 12, fill: '#5B6560' }} axisLine={false} tickLine={false} />
+                    <RTooltip
+                      formatter={(value) => [`KSh ${Number(value).toFixed(1)}M`, constituency.name]}
+                      contentStyle={{ fontSize: 13, borderRadius: 6, borderColor: '#E2E5E1' }}
+                    />
+                    <Line
+                      type="monotone"
+                      dataKey="allocation"
+                      name={constituency.name}
+                      stroke="#14532D"
+                      strokeWidth={2}
+                      dot={{ r: 3 }}
+                      isAnimationActive={false}
+                    />
+                  </LineChart>
+                </ResponsiveContainer>
+              )}
             </div>
           </Card>
 
@@ -241,7 +276,7 @@ export default function ConstituencyProfile() {
                       <p className="font-medium text-ink">{f.id}</p>
                       <p className="text-ink-muted mt-0.5">{f.finding || f.note}</p>
                       {f.mp_name && (
-                       <p className="text-xs text-ink-faint mt-1">{f.mp_name}</p> 
+                        <p className="text-xs text-ink-faint mt-1">{f.mp_name}</p>
                       )}
                     </div>
                     <Badge tone={f.finding_type?.toLowerCase() === 'misappropriation' ? 'risk' : 'good'}>
